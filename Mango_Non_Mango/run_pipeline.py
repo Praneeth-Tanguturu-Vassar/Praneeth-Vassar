@@ -20,18 +20,17 @@ Usage
 # CONFIG  –  edit this block to change paths and settings
 # =============================================================================
 
-# ---- Input paths ------------------------------------------------------------
 BBOXES_PATH = "/media/vassarml/HDD/Praneeth/output/Tree_geojson/Tree.shp"
 RGB_PATH    = "/media/vassarml/HDD/Praneeth/output/Pulicherla_rgb"
 EMB_PATH    = "/media/vassarml/HDD/Praneeth/output/pulicherla_block_embeddings"
 GT_PATH     = "/media/vassarml/HDD/Praneeth/Praneeth-Vassar/Mango_Non_Mango/Mango_NonMango.tif"
 
 # ---- Output path ------------------------------------------------------------
-OUT_DIR     = "/media/vassarml/HDD/Praneeth/output/pulicherla_block_results"
+OUT_DIR     = "/media/vassarml/HDD/Praneeth/output/pulicherla_block_results_100"
 
 # ---- Feature selection ------------------------------------------------------
 FEATURE_SELECTION = True    # True = select important features | False = use all 131
-FI_THRESHOLD      = 0.95    # cumulative MDI importance to cover (only used when FEATURE_SELECTION=True)
+FI_THRESHOLD      = 1    # cumulative MDI importance to cover (only used when FEATURE_SELECTION=True)
 
 # ---- Training ---------------------------------------------------------------
 FOLDS        = 5
@@ -490,32 +489,44 @@ def emb_features_infer(rc, arr, src, h, w):
     else:
         todo = np.nonzero(~(single & ~inb))[0]
     for k in todo:
-        r0, r1, c0, c1 = rc[k]
-        r0, c0 = max(r0, 0), max(c0, 0)
-        r1, c1 = min(r1, h), min(c1, w)
-        if r1 <= r0 or c1 <= c0:
-            continue
-        if arr is not None:
-            a = arr[:, r0:r1, c0:c1]
-        else:
-            a = src.read(window=Window(c0, r0, c1 - c0, r1 - r0)).astype(np.float32)
-            if src.nodata is not None and not np.isnan(src.nodata):
-                a[a == src.nodata] = np.nan
-        F[k] = np.nanmean(a.reshape(a.shape[0], -1), axis=1)
+      for pad in (0, 1, 2):
+          r0, r1, c0, c1 = rc[k]
+          r0, c0 = max(r0 - pad, 0), max(c0 - pad, 0)
+          r1, c1 = min(r1 + pad, h), min(c1 + pad, w)
+          if r1 <= r0 or c1 <= c0:
+              continue
+          if arr is not None:
+              a = arr[:, r0:r1, c0:c1]
+          else:
+              a = src.read(window=Window(c0, r0, c1 - c0, r1 - r0)).astype(np.float32)
+              if src.nodata is not None and not np.isnan(src.nodata):
+                  a[a == src.nodata] = np.nan
+          v = np.nanmean(a.reshape(a.shape[0], -1), axis=1)
+          if not np.isnan(v).any() and v.any():
+              F[k] = v
+              break
     bad = np.isnan(F).any(axis=1) | ~F.any(axis=1)
     F[bad] = np.nan
     return F
 
 
+
 def sample_rgb_infer(tiles, xy, win):
-    """RGB at bbox centre from all tiles; single row-strip pass per tile."""
+    """RGB at bbox centre from all tiles; single row-strip pass per tile.
+    Corrupted / unreadable tiles are skipped with a warning."""
     out  = np.full((len(xy), 3), np.nan, np.float32)
     done = np.zeros(len(xy), bool)
     half = win // 2
     offs = [(dy, dx) for dy in range(-half, half + 1)
                      for dx in range(-half, half + 1)]
     for path in tqdm(tiles, desc="RGB tiles (inference)"):
-        with rasterio.open(path) as src:
+        try:
+            src_obj = rasterio.open(path)
+        except Exception as e:
+            print(f"\n  [SKIP] not a valid raster -> {os.path.basename(path)}  ({e})",
+                  flush=True)
+            continue
+        with src_obj as src:
             l, b, r, t = src.bounds
             m   = (~done & (xy[:, 0] >= l) & (xy[:, 0] < r)
                          & (xy[:, 1] >  b) & (xy[:, 1] <= t))

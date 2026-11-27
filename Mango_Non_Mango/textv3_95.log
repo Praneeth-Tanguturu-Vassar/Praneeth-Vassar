@@ -1,0 +1,196 @@
+nohup: ignoring input
+
+============================================================
+  Mango vs Non-Mango Pipeline  (v3)
+============================================================
+  bboxes : /media/vassarml/HDD/Praneeth/output/Tree_geojson/Tree.shp
+  rgb    : /media/vassarml/HDD/Praneeth/output/Pulicherla_rgb
+  emb    : /media/vassarml/HDD/Praneeth/output/pulicherla_block_embeddings
+  gt     : /media/vassarml/HDD/Praneeth/Praneeth-Vassar/Mango_Non_Mango/Mango_NonMango.tif
+  out    : /media/vassarml/HDD/Praneeth/output/pulicherla_block_results_v3_95
+  feat.sel: ON  (threshold=0.95)
+  predict : YES
+============================================================
+
+────────────────────────────────────────────────────────────
+[Step 1/5] Scanning & loading rasters …
+────────────────────────────────────────────────────────────
+
+rgb: scanning 77 tiles for validity …
+rgb: check tiles:   0%|          | 0/77 [00:00<?, ?it/s]rgb: check tiles:  52%|█████▏    | 40/77 [00:00<00:00, 396.41it/s]  [SKIP] not a valid raster -> Pulicherla_67_20.tif  (Pulicherla_67_20.tif: TIFFReadDirectory:Failed to read directory at offset 88408)
+  [SKIP] not a valid raster -> Pulicherla_68_20.tif  (Pulicherla_68_20.tif: TIFFReadDirectory:Failed to read directory at offset 1464664)
+  [SKIP] not a valid raster -> Pulicherla_69_20.tif  (Pulicherla_69_20.tif: TIFFReadDirectory:Failed to read directory at offset 3430744)
+  [SKIP] not a valid raster -> Pulicherla_70_20.tif  (Pulicherla_70_20.tif: TIFFReadDirectory:Failed to read directory at offset 3823960)
+  [SKIP] not a valid raster -> Pulicherla_71_20.tif  (Pulicherla_71_20.tif: TIFFReadDirectory:Failed to read directory at offset 3758424)
+  [SKIP] not a valid raster -> Pulicherla_72_20.tif  (Pulicherla_72_20.tif: TIFFReadDirectory:Failed to read directory at offset 2775384)
+  [SKIP] not a valid raster -> Pulicherla_73_20.tif  (Pulicherla_73_20.tif: TIFFReadDirectory:Failed to read directory at offset 1071448)
+  [SKIP] not a valid raster -> Pulicherla_74_20.tif  (Pulicherla_74_20.tif: TIFFReadDirectory:Failed to read directory at offset 547160)
+  [SKIP] not a valid raster -> Pulicherla_75_20.tif  (Pulicherla_75_20.tif: TIFFReadDirectory:Failed to read directory at offset 809304)
+rgb: check tiles: 100%|██████████| 77/77 [00:00<00:00, 516.14it/s]
+rgb: 68 valid tiles, 9 skipped
+rgb: mosaicking 68 valid tiles -> /media/vassarml/HDD/Praneeth/output/pulicherla_block_results_v3_95/rgb_mosaic.vrt
+/home/vassarml/miniconda3/envs/FieldwiseAI/lib/python3.10/site-packages/osgeo/gdal.py:312: FutureWarning: Neither gdal.UseExceptions() nor gdal.DontUseExceptions() has been explicitly called. In GDAL 4.0, exceptions will be enabled by default.
+  warnings.warn(
+
+emb: scanning 17 tiles for validity …
+emb: check tiles:   0%|          | 0/17 [00:00<?, ?it/s]emb: check tiles: 100%|██████████| 17/17 [00:00<00:00, 645.27it/s]
+emb: 17 valid tiles, 0 skipped
+emb: mosaicking 17 valid tiles -> /media/vassarml/HDD/Praneeth/output/pulicherla_block_results_v3_95/emb_mosaic.vrt
+
+[Step 1/5] Opening rasters …
+  RGB  : 174295×107310 px | 3 bands | CRS=3857
+  EMB  : 3072×2048 px | 128 bands | CRS=4326
+  GT   : 3367×6230 px  | 1 band  | CRS=4326
+loading embeddings into RAM (3.2 GB) …
+load emb:   0%|          | 0/2 [00:00<?, ?it/s]load emb:  50%|█████     | 1/2 [03:27<03:27, 207.22s/it]load emb: 100%|██████████| 2/2 [06:17<00:00, 185.60s/it]load emb: 100%|██████████| 2/2 [06:17<00:00, 188.84s/it]
+
+[Step 1/5] Reading bboxes …
+  Loaded 1250233 tree bboxes from Tree.shp
+  Workers: 4 | Chunk: 2000
+
+[Step 1/5] Labelling bboxes from GT mask (pool=300000) …
+label bboxes from GT:   0%|          | 0/300000 [00:00<?, ?obj/s]label bboxes from GT:   1%|          | 2000/300000 [00:00<01:04, 4647.45obj/s]label bboxes from GT:   3%|▎         | 10000/300000 [00:00<00:15, 18320.18obj/s]label bboxes from GT:   6%|▌         | 18000/300000 [00:00<00:11, 25504.45obj/s]label bboxes from GT:   9%|▊         | 26000/300000 [00:01<00:09, 29822.76obj/s]label bboxes from GT:  11%|█▏        | 34000/300000 [00:01<00:08, 32838.21obj/s]label bboxes from GT:  14%|█▍        | 42000/300000 [00:01<00:07, 34566.12obj/s]label bboxes from GT:  17%|█▋        | 50000/300000 [00:01<00:06, 36159.19obj/s]label bboxes from GT:  19%|█▊        | 56000/300000 [00:01<00:06, 39050.09obj/s]label bboxes from GT:  21%|██        | 62000/300000 [00:01<00:05, 42530.04obj/s]label bboxes from GT:  23%|██▎       | 68000/300000 [00:02<00:05, 38771.08obj/s]label bboxes from GT:  25%|██▍       | 74000/300000 [00:02<00:06, 35849.57obj/s]label bboxes from GT:  27%|██▋       | 80000/300000 [00:02<00:05, 38367.57obj/s]label bboxes from GT:  29%|██▊       | 86000/300000 [00:02<00:05, 41904.15obj/s]label bboxes from GT:  31%|███       | 92000/300000 [00:02<00:05, 37650.85obj/s]label bboxes from GT:  33%|███▎      | 98000/300000 [00:02<00:05, 35951.57obj/s]label bboxes from GT:  35%|███▍      | 104000/300000 [00:03<00:05, 38445.25obj/s]label bboxes from GT:  37%|███▋      | 110000/300000 [00:03<00:04, 42044.48obj/s]label bboxes from GT:  39%|███▊      | 116000/300000 [00:03<00:04, 37514.97obj/s]label bboxes from GT:  41%|████      | 122000/300000 [00:03<00:05, 33443.46obj/s]label bboxes from GT:  43%|████▎     | 128000/300000 [00:03<00:05, 31485.23obj/s]label bboxes from GT:  45%|████▌     | 136000/300000 [00:04<00:04, 32856.63obj/s]label bboxes from GT:  48%|████▊     | 144000/300000 [00:04<00:04, 33748.42obj/s]label bboxes from GT:  51%|█████     | 152000/300000 [00:04<00:04, 33610.15obj/s]label bboxes from GT:  53%|█████▎    | 160000/300000 [00:04<00:04, 33662.91obj/s]label bboxes from GT:  56%|█████▌    | 168000/300000 [00:04<00:03, 33909.90obj/s]label bboxes from GT:  59%|█████▊    | 176000/300000 [00:05<00:03, 35069.40obj/s]label bboxes from GT:  61%|██████▏   | 184000/300000 [00:05<00:03, 36236.28obj/s]label bboxes from GT:  64%|██████▍   | 192000/300000 [00:05<00:02, 37029.05obj/s]label bboxes from GT:  67%|██████▋   | 200000/300000 [00:05<00:02, 37483.20obj/s]label bboxes from GT:  69%|██████▉   | 208000/300000 [00:06<00:02, 37298.01obj/s]label bboxes from GT:  72%|███████▏  | 216000/300000 [00:06<00:02, 37029.09obj/s]label bboxes from GT:  75%|███████▍  | 224000/300000 [00:06<00:02, 36395.62obj/s]label bboxes from GT:  77%|███████▋  | 232000/300000 [00:06<00:01, 36172.96obj/s]label bboxes from GT:  80%|████████  | 240000/300000 [00:06<00:01, 36131.63obj/s]label bboxes from GT:  83%|████████▎ | 248000/300000 [00:07<00:01, 35946.17obj/s]label bboxes from GT:  85%|████████▌ | 256000/300000 [00:07<00:01, 35796.83obj/s]label bboxes from GT:  88%|████████▊ | 264000/300000 [00:07<00:01, 33420.93obj/s]label bboxes from GT:  91%|█████████ | 272000/300000 [00:07<00:00, 31386.54obj/s]label bboxes from GT:  93%|█████████▎| 280000/300000 [00:08<00:00, 30049.88obj/s]label bboxes from GT:  96%|█████████▌| 288000/300000 [00:08<00:00, 29976.14obj/s]label bboxes from GT:  98%|█████████▊| 294000/300000 [00:08<00:00, 32928.56obj/s]label bboxes from GT:  99%|█████████▉| 298000/300000 [00:08<00:00, 29857.58obj/s]label bboxes from GT: 100%|██████████| 300000/300000 [00:08<00:00, 33569.96obj/s]
+  Labelled pool result:
+    Mango       : 34295
+    Non-mango   : 112
+    Unlabelled  : 265593
+
+  Sampled for training:
+    Mango       : 25000
+    Non-mango   : 112
+
+  Topping up non-mango with 24888 random GT==2 pixels …
+scan GT for class 2:   0%|          | 0/3115 [00:00<?, ?it/s]scan GT for class 2:  23%|██▎       | 728/3115 [00:00<00:00, 7273.24it/s]scan GT for class 2:  58%|█████▊    | 1806/3115 [00:00<00:00, 9330.01it/s]scan GT for class 2:  94%|█████████▍| 2937/3115 [00:00<00:00, 10231.09it/s]scan GT for class 2: 100%|██████████| 3115/3115 [00:00<00:00, 9926.12it/s] 
+  Random non-mango pixels added: 24888
+
+[Step 1/5] Extracting 131 features (128 embedding + 3 RGB) for 50000 samples …
+extract features:   0%|          | 0/50000 [00:00<?, ?obj/s]extract features:   4%|▍         | 2000/50000 [00:05<02:19, 344.90obj/s]extract features:  12%|█▏        | 6000/50000 [00:05<00:34, 1277.58obj/s]extract features:  20%|██        | 10000/50000 [00:09<00:32, 1249.80obj/s]extract features:  24%|██▍       | 12000/50000 [00:09<00:23, 1612.99obj/s]extract features:  32%|███▏      | 16000/50000 [00:09<00:12, 2753.38obj/s]extract features:  36%|███▌      | 18000/50000 [00:12<00:18, 1749.27obj/s]extract features:  40%|████      | 20000/50000 [00:12<00:14, 2106.06obj/s]extract features:  44%|████▍     | 22000/50000 [00:12<00:10, 2640.45obj/s]extract features:  48%|████▊     | 24000/50000 [00:12<00:07, 3333.64obj/s]extract features:  52%|█████▏    | 26000/50000 [00:14<00:11, 2063.21obj/s]extract features:  60%|██████    | 30000/50000 [00:15<00:05, 3425.01obj/s]extract features:  64%|██████▍   | 32000/50000 [00:15<00:04, 4125.97obj/s]extract features:  68%|██████▊   | 34000/50000 [00:16<00:05, 2759.82obj/s]extract features:  72%|███████▏  | 36000/50000 [00:16<00:04, 3483.11obj/s]extract features:  80%|████████  | 40000/50000 [00:16<00:01, 5356.30obj/s]extract features:  84%|████████▍ | 42000/50000 [00:18<00:02, 3314.25obj/s]extract features:  92%|█████████▏| 46000/50000 [00:18<00:00, 5223.44obj/s]extract features:  96%|█████████▌| 48000/50000 [00:18<00:00, 6199.11obj/s]extract features: 100%|██████████| 50000/50000 [00:19<00:00, 3984.36obj/s]extract features: 100%|██████████| 50000/50000 [00:19<00:00, 2532.47obj/s]
+
+  Feature extraction complete:
+    Total usable samples : 39873
+    Mango                : 24987
+    Non-mango            : 14886
+    Saved -> train_table.csv
+
+────────────────────────────────────────────────────────────
+[Step 2/5] Feature selection
+────────────────────────────────────────────────────────────
+  Mode      : ON
+  Threshold : 95% cumulative MDI importance
+  Fitting RF on 39873 samples to rank 131 features …
+
+[Step 2] Feature selection (MDI threshold=95%) …
+
+  ┌─ Feature Selection Result ──────────────────────────────
+  │  Total features      : 131
+  │  Selected features   : 100  (covers 95% MDI importance)
+  │    Embedding bands   : 97 / 128
+  │    RGB bands         : 3 / 3
+  │
+  │  Top-10 by importance:
+  │    rank   1  e34       MDI=0.05923  (5.92%)  [embedding]
+  │    rank   2  e122      MDI=0.04924  (4.92%)  [embedding]
+  │    rank   3  e6        MDI=0.04883  (4.88%)  [embedding]
+  │    rank   4  e18       MDI=0.04874  (4.87%)  [embedding]
+  │    rank   5  e85       MDI=0.04319  (4.32%)  [embedding]
+  │    rank   6  e24       MDI=0.03581  (3.58%)  [embedding]
+  │    rank   7  e124      MDI=0.03393  (3.39%)  [embedding]
+  │    rank   8  e9        MDI=0.02960  (2.96%)  [embedding]
+  │    rank   9  e70       MDI=0.02549  (2.55%)  [embedding]
+  │    rank  10  e50       MDI=0.02418  (2.42%)  [embedding]
+  │
+  │  All 100 selected features (sorted by index):
+  │    e0, e1, e2, e3, e4, e5, e6, e9, e12, e13
+  │    e14, e16, e17, e18, e19, e21, e22, e23, e24, e25
+  │    e26, e27, e29, e31, e32, e33, e34, e36, e37, e39
+  │    e41, e42, e43, e44, e45, e47, e49, e50, e51, e52
+  │    e53, e55, e56, e57, e58, e59, e61, e62, e64, e65
+  │    e68, e69, e70, e71, e72, e73, e74, e75, e76, e77
+  │    e78, e79, e80, e82, e83, e85, e86, e87, e89, e91
+  │    e92, e95, e96, e97, e99, e100, e101, e102, e104, e105
+  │    e106, e107, e109, e110, e114, e115, e116, e117, e118, e119
+  │    e121, e122, e123, e124, e125, e126, e127, r, g, b
+  └─────────────────────────────────────────────────────────
+  Saved -> feature_importance.csv, selected_features.json
+
+────────────────────────────────────────────────────────────
+[Step 3/5] Spatial CV  (5 folds | 100 features)
+────────────────────────────────────────────────────────────
+CV folds:   0%|          | 0/5 [00:00<?, ?it/s]CV folds:   0%|          | 0/5 [00:21<?, ?it/s, mango_f1=0.981]CV folds:  20%|██        | 1/5 [00:21<01:25, 21.38s/it, mango_f1=0.981]CV folds:  20%|██        | 1/5 [00:42<01:25, 21.38s/it, mango_f1=0.937]CV folds:  40%|████      | 2/5 [00:42<01:03, 21.03s/it, mango_f1=0.937]CV folds:  40%|████      | 2/5 [01:00<01:03, 21.03s/it, mango_f1=0.968]CV folds:  60%|██████    | 3/5 [01:00<00:39, 19.75s/it, mango_f1=0.968]CV folds:  60%|██████    | 3/5 [01:21<00:39, 19.75s/it, mango_f1=0.958]CV folds:  80%|████████  | 4/5 [01:21<00:20, 20.21s/it, mango_f1=0.958]CV folds:  80%|████████  | 4/5 [01:41<00:20, 20.21s/it, mango_f1=0.983]CV folds: 100%|██████████| 5/5 [01:41<00:00, 20.06s/it, mango_f1=0.983]CV folds: 100%|██████████| 5/5 [01:41<00:00, 20.22s/it, mango_f1=0.983]
+
+=== Spatial CV – all samples ===
+class       precision   recall       f1   support
+non-mango       0.965    0.929    0.947     14886
+mango           0.959    0.980    0.969     24987
+macro avg       0.962    0.955    0.958
+confusion matrix [rows=true, cols=pred] (non-mango=0, mango=1)
+ [[13833  1053]
+ [  497 24490]]
+ROC-AUC: 0.9913
+
+=== Spatial CV – real bboxes only ===
+class       precision   recall       f1   support
+non-mango       0.095    0.468    0.158       111
+mango           0.998    0.980    0.989     24987
+macro avg       0.546    0.724    0.573
+confusion matrix [rows=true, cols=pred] (non-mango=0, mango=1)
+ [[   52    59]
+ [  497 24490]]
+ROC-AUC: 0.9025
+  Saved -> metrics.json
+
+────────────────────────────────────────────────────────────
+[Step 4/5] Final model training
+────────────────────────────────────────────────────────────
+  Training RF + XGB ensemble on 39873 samples with 100 features …
+  Saved -> mango_ensemble.joblib
+
+────────────────────────────────────────────────────────────
+[Step 5/5] Inference on all 1250233 bboxes
+────────────────────────────────────────────────────────────
+  Using 100 selected features for prediction …
+loading embeddings into RAM (3.2 GB) …
+load emb:   0%|          | 0/2 [00:00<?, ?it/s]load emb:  50%|█████     | 1/2 [03:34<03:34, 214.72s/it]load emb: 100%|██████████| 2/2 [06:32<00:00, 193.13s/it]load emb: 100%|██████████| 2/2 [06:32<00:00, 196.37s/it]
+  Sampling RGB at 1250233 bbox centres …
+RGB tiles (inference):   0%|          | 0/77 [00:00<?, ?it/s]RGB tiles (inference):   1%|▏         | 1/77 [00:02<03:37,  2.86s/it]RGB tiles (inference):   3%|▎         | 2/77 [00:06<03:54,  3.12s/it]RGB tiles (inference):   4%|▍         | 3/77 [00:08<03:35,  2.92s/it]RGB tiles (inference):   5%|▌         | 4/77 [00:11<03:30,  2.88s/it]RGB tiles (inference):   6%|▋         | 5/77 [00:14<03:21,  2.80s/it]RGB tiles (inference):   8%|▊         | 6/77 [00:17<03:19,  2.81s/it]RGB tiles (inference):   9%|▉         | 7/77 [00:19<03:15,  2.79s/it]RGB tiles (inference):  10%|█         | 8/77 [00:22<03:10,  2.77s/it]RGB tiles (inference):  12%|█▏        | 9/77 [00:25<03:07,  2.76s/it]RGB tiles (inference):  13%|█▎        | 10/77 [00:28<03:04,  2.75s/it]RGB tiles (inference):  14%|█▍        | 11/77 [00:31<03:18,  3.01s/it]RGB tiles (inference):  16%|█▌        | 12/77 [00:34<03:18,  3.06s/it]RGB tiles (inference):  17%|█▋        | 13/77 [00:39<03:53,  3.65s/it]RGB tiles (inference):  18%|█▊        | 14/77 [00:43<03:43,  3.55s/it]RGB tiles (inference):  19%|█▉        | 15/77 [00:46<03:39,  3.54s/it]RGB tiles (inference):  21%|██        | 16/77 [00:48<03:12,  3.15s/it]RGB tiles (inference):  22%|██▏       | 17/77 [00:52<03:15,  3.26s/it]RGB tiles (inference):  23%|██▎       | 18/77 [00:56<03:19,  3.38s/it]RGB tiles (inference):  25%|██▍       | 19/77 [00:59<03:10,  3.29s/it]RGB tiles (inference):  26%|██▌       | 20/77 [01:02<03:13,  3.40s/it]RGB tiles (inference):  27%|██▋       | 21/77 [01:08<03:49,  4.10s/it]RGB tiles (inference):  29%|██▊       | 22/77 [01:12<03:34,  3.90s/it]RGB tiles (inference):  30%|██▉       | 23/77 [01:15<03:17,  3.65s/it]RGB tiles (inference):  31%|███       | 24/77 [01:19<03:28,  3.94s/it]RGB tiles (inference):  32%|███▏      | 25/77 [01:23<03:21,  3.87s/it]RGB tiles (inference):  34%|███▍      | 26/77 [01:27<03:13,  3.79s/it]RGB tiles (inference):  35%|███▌      | 27/77 [01:30<02:58,  3.58s/it]RGB tiles (inference):  36%|███▋      | 28/77 [01:34<03:01,  3.70s/it]RGB tiles (inference):  38%|███▊      | 29/77 [01:37<02:49,  3.53s/it]RGB tiles (inference):  39%|███▉      | 30/77 [01:43<03:19,  4.25s/it]RGB tiles (inference):  40%|████      | 31/77 [01:46<03:06,  4.06s/it]RGB tiles (inference):  42%|████▏     | 32/77 [01:50<02:57,  3.95s/it]RGB tiles (inference):  43%|████▎     | 33/77 [01:53<02:46,  3.79s/it]RGB tiles (inference):  44%|████▍     | 34/77 [01:56<02:30,  3.50s/it]RGB tiles (inference):  45%|████▌     | 35/77 [02:00<02:28,  3.54s/it]RGB tiles (inference):  47%|████▋     | 36/77 [02:03<02:23,  3.49s/it]RGB tiles (inference):  48%|████▊     | 37/77 [02:07<02:17,  3.45s/it]RGB tiles (inference):  49%|████▉     | 38/77 [02:11<02:21,  3.62s/it]RGB tiles (inference):  51%|█████     | 39/77 [02:16<02:38,  4.16s/it]RGB tiles (inference):  52%|█████▏    | 40/77 [02:20<02:27,  3.97s/it]RGB tiles (inference):  53%|█████▎    | 41/77 [02:23<02:18,  3.85s/it]RGB tiles (inference):  55%|█████▍    | 42/77 [02:27<02:14,  3.85s/it]RGB tiles (inference):  56%|█████▌    | 43/77 [02:31<02:09,  3.79s/it]RGB tiles (inference):  57%|█████▋    | 44/77 [02:34<01:58,  3.59s/it]RGB tiles (inference):  58%|█████▊    | 45/77 [02:37<01:50,  3.46s/it]RGB tiles (inference):  60%|█████▉    | 46/77 [02:41<01:50,  3.57s/it]RGB tiles (inference):  61%|██████    | 47/77 [02:45<01:52,  3.76s/it]RGB tiles (inference):  62%|██████▏   | 48/77 [02:51<02:06,  4.36s/it]RGB tiles (inference):  64%|██████▎   | 49/77 [02:54<01:54,  4.09s/it]RGB tiles (inference):  65%|██████▍   | 50/77 [02:57<01:43,  3.82s/it]RGB tiles (inference):  66%|██████▌   | 51/77 [03:01<01:35,  3.67s/it]RGB tiles (inference):  68%|██████▊   | 52/77 [03:05<01:33,  3.74s/it]RGB tiles (inference):  69%|██████▉   | 53/77 [03:08<01:30,  3.78s/it]RGB tiles (inference):  70%|███████   | 54/77 [03:12<01:28,  3.86s/it]RGB tiles (inference):  71%|███████▏  | 55/77 [03:17<01:31,  4.14s/it]RGB tiles (inference):  73%|███████▎  | 56/77 [03:20<01:20,  3.82s/it]RGB tiles (inference):  74%|███████▍  | 57/77 [03:24<01:16,  3.81s/it]RGB tiles (inference):  75%|███████▌  | 58/77 [03:27<01:09,  3.66s/it]RGB tiles (inference):  77%|███████▋  | 59/77 [03:30<00:59,  3.33s/it]RGB tiles (inference):  78%|███████▊  | 60/77 [03:32<00:51,  3.04s/it]RGB tiles (inference):  79%|███████▉  | 61/77 [03:36<00:50,  3.17s/it]RGB tiles (inference):  81%|████████  | 62/77 [03:40<00:50,  3.38s/it]RGB tiles (inference):  82%|████████▏ | 63/77 [03:44<00:50,  3.63s/it]
+  [SKIP] not a valid raster -> Pulicherla_67_20.tif  (Pulicherla_67_20.tif: TIFFReadDirectory:Failed to read directory at offset 88408)
+
+  [SKIP] not a valid raster -> Pulicherla_68_20.tif  (Pulicherla_68_20.tif: TIFFReadDirectory:Failed to read directory at offset 1464664)
+RGB tiles (inference):  84%|████████▍ | 65/77 [03:44<00:23,  1.98s/it]
+  [SKIP] not a valid raster -> Pulicherla_69_20.tif  (Pulicherla_69_20.tif: TIFFReadDirectory:Failed to read directory at offset 3430744)
+RGB tiles (inference):  87%|████████▋ | 67/77 [03:48<00:20,  2.08s/it]
+  [SKIP] not a valid raster -> Pulicherla_70_20.tif  (Pulicherla_70_20.tif: TIFFReadDirectory:Failed to read directory at offset 3823960)
+
+  [SKIP] not a valid raster -> Pulicherla_71_20.tif  (Pulicherla_71_20.tif: TIFFReadDirectory:Failed to read directory at offset 3758424)
+
+  [SKIP] not a valid raster -> Pulicherla_72_20.tif  (Pulicherla_72_20.tif: TIFFReadDirectory:Failed to read directory at offset 2775384)
+
+  [SKIP] not a valid raster -> Pulicherla_73_20.tif  (Pulicherla_73_20.tif: TIFFReadDirectory:Failed to read directory at offset 1071448)
+
+  [SKIP] not a valid raster -> Pulicherla_74_20.tif  (Pulicherla_74_20.tif: TIFFReadDirectory:Failed to read directory at offset 547160)
+
+  [SKIP] not a valid raster -> Pulicherla_75_20.tif  (Pulicherla_75_20.tif: TIFFReadDirectory:Failed to read directory at offset 809304)
+RGB tiles (inference):  96%|█████████▌| 74/77 [03:50<00:02,  1.23it/s]RGB tiles (inference):  97%|█████████▋| 75/77 [03:53<00:02,  1.09s/it]RGB tiles (inference):  99%|█████████▊| 76/77 [03:56<00:01,  1.39s/it]RGB tiles (inference): 100%|██████████| 77/77 [03:59<00:00,  1.70s/it]RGB tiles (inference): 100%|██████████| 77/77 [03:59<00:00,  3.11s/it]
+  Running prediction …
+features + predict:   0%|          | 0/7 [00:00<?, ?it/s]features + predict:  14%|█▍        | 1/7 [00:15<01:35, 15.84s/it]features + predict:  29%|██▊       | 2/7 [00:29<01:13, 14.76s/it]features + predict:  43%|████▎     | 3/7 [00:44<00:59, 14.88s/it]features + predict:  57%|█████▋    | 4/7 [01:01<00:46, 15.66s/it]features + predict:  71%|███████▏  | 5/7 [01:16<00:30, 15.49s/it]features + predict:  86%|████████▌ | 6/7 [01:30<00:14, 14.76s/it]features + predict: 100%|██████████| 7/7 [01:37<00:00, 12.22s/it]features + predict: 100%|██████████| 7/7 [01:37<00:00, 13.89s/it]
+
+  Prediction summary (threshold=0.50):
+    mango            977982  (78.2%)
+    nodata           224031  (17.9%)
+    non-mango         48220  (3.9%)
+
+  Writing /media/vassarml/HDD/Praneeth/output/pulicherla_block_results_v3_95/bboxes_classified.gpkg …
+  Saved -> bboxes_classified.gpkg
+
+============================================================
+  PIPELINE COMPLETE  (v3)
+============================================================
+  Output folder: /media/vassarml/HDD/Praneeth/output/pulicherla_block_results_v3_95
+────────────────────────────────────────────────────────────
+  train_table.csv                     37505.7 KB
+  feature_importance.csv              9.7 KB
+  selected_features.json              2.0 KB
+  mango_ensemble.joblib               39902.5 KB
+  metrics.json                        0.7 KB
+  bboxes_classified.gpkg              267716.0 KB
+============================================================

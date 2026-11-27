@@ -242,6 +242,7 @@ def scan_images(input_dir: str) -> list:
     print("STEP 4 : Scanning input directory for GeoTIFF images")
     print(f"  Directory: {input_dir}")
 
+
     exts  = {".tif", ".tiff", ".TIF", ".TIFF"}
     paths = sorted([
         str(p) for p in Path(input_dir).rglob("*")
@@ -357,7 +358,8 @@ def save_progress(output_dir: str,
              counts_19       = counts_19,
              counts_3        = counts_3,
              completed_stems = np.array(list(completed_stems)))
-    os.replace(tmp, path)   # atomic -- safe against mid-write kills
+    # np.savez always appends .npz, so the actual file is tmp + ".npz"
+    os.replace(tmp + ".npz", path)   # atomic -- safe against mid-write kills
 
 
 def validate_geotiff(path: str, expected_h: int, expected_w: int) -> tuple:
