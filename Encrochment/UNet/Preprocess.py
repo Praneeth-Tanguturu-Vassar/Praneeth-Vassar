@@ -202,7 +202,13 @@ def tile_and_match(
                 continue
 
             # Read mask patch (same window — they are spatially aligned)
-            mask_data = mask_src.read(1, window=win)     # (h, w)
+            #mask_data = mask_src.read(1, window=win)     # (h, w)
+            # Mask is a different extent on the same grid: map the image window
+            # into mask pixel space; outside the mask -> 0 (becomes NODATA)
+            mwin = from_bounds(*rasterio.windows.bounds(win, img_src.transform), transform=mask_src.transform)
+            mwin = Window(round(mwin.col_off), round(mwin.row_off), w, h)
+            mask_data = mask_src.read(1, window=mwin, boundless=True, fill_value=0)
+            
             if h < tile_size or w < tile_size:
                 mask_data = np.pad(
                     mask_data,
