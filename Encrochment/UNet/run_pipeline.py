@@ -3,54 +3,84 @@ run_pipeline.py
 ===============
 Entry point. Edit CONFIG below, then:
 
+    # Step 1 – prepare tiles from raw scene + mask (run once)
+    python run_pipeline.py --mode prep
+
+    # Step 2 – train
     python run_pipeline.py --mode train
+
+    # Step 3 – predict on a file or folder
     python run_pipeline.py --mode predict --input scene.tif --output out/scene_lulc.tif
     python run_pipeline.py --mode predict --input scenes_dir/ --output out_dir/
-    python run_pipeline.py --mode all          # train, then predict on CONFIG["predict_input"]
+
+    # Train then predict in one shot
+    python run_pipeline.py --mode all
 
 Any CONFIG value can be overridden from the command line (see --help).
+
+Sobel note
+----------
+A Sobel edge band is automatically derived from the RGB channels (luminance
+= 0.299 R + 0.587 G + 0.114 B) inside the model at every forward pass.
+You do NOT need to precompute or add it to the input files.
 """
 
 import argparse
 
 # ----------------------------------------------------------------------------
-# Classes: the list index IS the pixel value in your mask tiles.
-# Keep this order identical to how your masks were labelled. 255 = ignore.
+# Classes: the list index IS the pixel value written into the mask tiles
+# by Preprocess.py (always 0-based). The raw mask has 1-indexed labels
+# (1=Trees, 2=Agriculture, 3=Water, 4=Buildings); Preprocess.py subtracts
+# class_offset so they become 0–3 here. 255 = ignore / nodata.
 # ----------------------------------------------------------------------------
 CLASSES = [
-    # (name,          RGB colour for the output map)
-    ("buildings",     (220,  20,  60)),   # 0
-    ("roads",         (128, 128, 128)),   # 1
-    ("cropland",      (255, 215,   0)),   # 2  actively growing crop
-    ("fallow",        (210, 180, 140)),   # 3  harvested / fallow agri land
-    ("trees",         ( 34, 139,  34)),   # 4  forest, plantations, orchards
-    ("water",         ( 30, 144, 255)),   # 5
-    ("barren",        (160,  82,  45)),   # 6  open / rocky / bare land
+    # (name,            RGB colour for the output map)
+    ("trees",           ( 34, 139,  34)),   # 0  ← raw mask value 1
+    ("agriculture",     (255, 215,   0)),   # 1  ← raw mask value 2
+    ("water",           ( 30, 144, 255)),   # 2  ← raw mask value 3
+    ("buildings",       (220,  20,  60)),   # 3  ← raw mask value 4
+    ("others",          (160,  82,  45)),   # 4  ← raw mask value 5
 ]
 
 CONFIG = {
-    # Data
-    "data_dir": "data",            # contains train/ and val/ with images/ and masks/
-    "max_val": 10000.0,            # reflectance scale: 10000 (S2 L2A), 255 (uint8), 65535, ...
+    # ---- Pre-processing (--mode prep) ----------------------------------------
+    # Folder containing ground-truth mask tiles matched by tile ID (e.g. R088C081)
+    # Files like: R088C081_CLUSTER_CLIPPED.tif  (1=Trees 2=Agri 3=Water 4=Buildings 5=Others)
+    "train_masks_dir": "/home/praneeth/data/deployment/Enchrochment/IN/Assam/Train",
+    # Folder of 4-band scene images matched by the same tile ID
+    # Files like: AssamLR_15HD_BGRN_BBA_24Q1_R088C081.tif
+    "images_dir":      "/home/praneeth/data/deployment/Enchrochment/IN/Assam/RGB_NIR",
+    # Raw mask pixel value of the FIRST class (1 because the mask is 1-indexed)
+    "class_offset": 1,
+    # Minimum fraction of labelled mask pixels required to keep a tile (0–1)
+    "min_valid_mask": 0.05,
 
-    # Model
-    "base": 64,                    # U-Net width; 32 for a lighter model / small datasets
+    # ---- Data ----------------------------------------------------------------
+    "data_dir": "data",            # train/ and val/ sub-dirs will be created here
+    # Reflectance scale: 10000 for Sentinel-2 L2A, 255 for uint8, 65535 for uint16
+    "max_val": 10000.0,
+
+    # ---- Model ---------------------------------------------------------------
+    "base": 64,                    # U-Net width; use 32 for smaller GPU / small dataset
     "dropout": 0.2,
-    "sobel_source": "luminance",   # Sobel edge band from "luminance" (RGB) or "nir"
+    # Sobel edge band derived from RGB luminance (0.299R + 0.587G + 0.114B) inside
+    # the model at every forward pass — no need to precompute it in the input files.
+    "sobel_source": "luminance",
 
-    # Training
+    # ---- Training ------------------------------------------------------------
     "epochs": 100,
     "batch_size": 8,
     "lr": 1e-3,
     "dice_weight": 0.5,
-    "patience": 15,                # early stopping on val mIoU
+    "patience": 15,                # early-stop patience on val mIoU
     "workers": 4,
     "seed": 42,
-    "checkpoint": "checkpoints/lulc_unet_best.pt",
+    "checkpoint": "checkpoints/assam_encroachment_best.pt",
 
-    # Inference
-    "predict_input": "scenes",     # a .tif file or a folder of .tif files
-    "predict_output": "predictions",
+    # ---- Inference -----------------------------------------------------------
+    # Predict on ALL tiles in RGB_NIR/ and write results to pred_unet/
+    "predict_input":  "/home/praneeth/data/deployment/Enchrochment/IN/Assam/RGB_NIR",
+    "predict_output": "/home/praneeth/data/deployment/Enchrochment/IN/Assam/pred_unet",
     "tile": 512,
     "overlap": 128,
     "tta": True,
@@ -59,8 +89,18 @@ CONFIG = {
 
 
 def parse_args():
-    ap = argparse.ArgumentParser(description="4-band U-Net LULC pipeline")
-    ap.add_argument("--mode", choices=["train", "predict", "all"], required=True)
+    ap = argparse.ArgumentParser(description="4-band U-Net LULC pipeline – Assam encroachment")
+    ap.add_argument("--mode", choices=["prep", "train", "predict", "all"], required=True,
+                    help="prep: tile data  |  train: train model  |  "
+                         "predict: run inference  |  all: train then predict")
+    # Prep args
+    ap.add_argument("--masks",  dest="train_masks_dir",
+                    help="Folder of ground-truth mask .tif files (overrides CONFIG train_masks_dir)")
+    ap.add_argument("--images", dest="images_dir",
+                    help="Folder of 4-band scene .tif files (overrides CONFIG images_dir)")
+    ap.add_argument("--class_offset", type=int,
+                    help="Pixel value of first class in the raw mask (default 1)")
+    # Training args
     ap.add_argument("--data", dest="data_dir")
     ap.add_argument("--max_val", type=float)
     ap.add_argument("--epochs", type=int)
@@ -69,6 +109,7 @@ def parse_args():
     ap.add_argument("--base", type=int)
     ap.add_argument("--workers", type=int)
     ap.add_argument("--checkpoint")
+    # Inference args
     ap.add_argument("--input", dest="predict_input")
     ap.add_argument("--output", dest="predict_output")
     ap.add_argument("--tile", type=int)
@@ -89,12 +130,29 @@ def main():
     if args.confidence:
         cfg["save_confidence"] = True
     cfg["classes"] = [name for name, _ in CLASSES]
-    cfg["colors"] = [color for _, color in CLASSES]
+    cfg["colors"]  = [color for _, color in CLASSES]
 
+    # ---- Prep ----------------------------------------------------------------
+    if args.mode == "prep":
+        from Preprocess import tile_and_match
+        tile_and_match(
+            train_masks_dir=cfg["train_masks_dir"],
+            images_dir=cfg["images_dir"],
+            output_dir=cfg["data_dir"],
+            tile_size=cfg["tile"],
+            class_offset=cfg["class_offset"],
+            num_classes=len(CLASSES),   # 5: trees, agriculture, water, buildings, others
+            min_valid_mask=cfg["min_valid_mask"],
+            seed=cfg["seed"],
+        )
+        return
+
+    # ---- Train ---------------------------------------------------------------
     if args.mode in ("train", "all"):
         from Training import train
         cfg["checkpoint"] = train(cfg)
 
+    # ---- Predict -------------------------------------------------------------
     if args.mode in ("predict", "all"):
         from Inference import predict_path
         predict_path(cfg["checkpoint"], cfg["predict_input"], cfg["predict_output"],
