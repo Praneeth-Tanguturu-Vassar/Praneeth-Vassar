@@ -103,8 +103,13 @@ def predict_scene(model, ckpt, device, input_path, output_path,
                 if done % 50 == 0 or done == total:
                     print(f"  {done}/{total} windows")
 
-        probs /= np.maximum(wsum, 1e-6)
-        pred = probs.argmax(0).astype(np.uint8)
+        #probs /= np.maximum(wsum, 1e-6)
+        #pred = probs.argmax(0).astype(np.uint8)
+        pred = np.empty((H, W), dtype=np.uint8)
+        for r in range(0, H, 1024):
+            sl = slice(r, min(r + 1024, H))
+            probs[:, sl] /= np.maximum(wsum[sl], 1e-6)
+            pred[sl] = probs[:, sl].argmax(0)
         pred[nodata] = IGNORE_INDEX
 
         profile = src.profile.copy()
