@@ -477,12 +477,12 @@ def main():
     )
     parser.add_argument(
         '--input_dir',
-        default="/home/vassarlabs/Documents/vs-code/GeoAI/Assam-POC/Copy of HRSI_15CM_KAMRUP(M)/HRSI_15CM_KAMRUP(M)/",
+        default="/media/vassarml/combined/Praneeth/Assam/HRSI_15CM_KAMRUP",
         help='Folder containing input BGRN TIF files'
     )
     parser.add_argument(
         '--output_dir',
-        default="/home/vassarlabs/Documents/vs-code/GeoAI/Assam-POC/output",
+        default="/media/vassarml/combined/Praneeth/Assam/output",
         help='Root output folder — subfolders with_downsampling/ and without_downsampling/ will be created inside'
     )
     parser.add_argument(
