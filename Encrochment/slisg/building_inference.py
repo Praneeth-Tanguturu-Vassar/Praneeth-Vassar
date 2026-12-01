@@ -88,7 +88,7 @@ TRITON_STARTUP_TIMEOUT = 120   # seconds to wait for server to come up
 REQUIRED_MODELS   = [
     "UNET_SENET154",        # Buildings
     "UNET_Combined_Veg",    # Vegetation
-    "UNET_New_WB",          # Water bodies
+          # Water bodies
 ]
 
 # Resampling methods to run when downsampling is ON
