@@ -30,16 +30,18 @@ import argparse
 # ----------------------------------------------------------------------------
 # Classes: the list index IS the pixel value written into the mask tiles
 # by Preprocess.py (always 0-based). The raw mask has 1-indexed labels
-# (1=Trees, 2=Agriculture, 3=Water, 4=Buildings); Preprocess.py subtracts
-# class_offset so they become 0–3 here. 255 = ignore / nodata.
+# (1=Wasteland, 2=Agriculture, 3=Water, 4=Buildings, 5=Others, 6=Trees);
+# Preprocess.py subtracts class_offset so they become 0–5 here.
+# 255 = ignore / nodata.
 # ----------------------------------------------------------------------------
 CLASSES = [
     # (name,            RGB colour for the output map)
-    ("trees",           ( 34, 139,  34)),   # 0  ← raw mask value 1
+    ("wasteland",       (194, 178, 128)),   # 0  ← raw mask value 1
     ("agriculture",     (255, 215,   0)),   # 1  ← raw mask value 2
     ("water",           ( 30, 144, 255)),   # 2  ← raw mask value 3
     ("buildings",       (220,  20,  60)),   # 3  ← raw mask value 4
-    ("others",          (160,  82,  45)),   # 4  ← raw mask value 5
+    ("others",          (160,  82,  45)),   # 4  ← raw mask value 5  (play area)
+    ("trees",           ( 34, 139,  34)),   # 5  ← raw mask value 6
 ]
 
 CONFIG = {
@@ -141,7 +143,7 @@ def main():
             output_dir=cfg["data_dir"],
             tile_size=cfg["tile"],
             class_offset=cfg["class_offset"],
-            num_classes=len(CLASSES),   # 5: trees, agriculture, water, buildings, others
+            num_classes=len(CLASSES),   # 6: wasteland, agriculture, water, buildings, others, trees
             min_valid_mask=cfg["min_valid_mask"],
             seed=cfg["seed"],
         )
