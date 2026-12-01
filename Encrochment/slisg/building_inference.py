@@ -87,9 +87,8 @@ TRITON_STARTUP_TIMEOUT = 120   # seconds to wait for server to come up
 
 # Models that must be ready before inference starts
 REQUIRED_MODELS   = [
-    "UNET_SENET154",        # Buildings
-    "UNET_New_Veg_Ndvi",    # Vegetation
-    "UNET_New_WB",          # Water bodies
+    "UNET_SENET154",
+    "UNET_Combined_Veg"# Water bodies
 ]
 
 # Resampling methods to run when downsampling is ON
@@ -309,7 +308,7 @@ def run_inference(preprocessed_path, output_tif_path, config_path, threshold=0.3
     predictor = EnsemblePredictor(config_path=config_path)
     predictor.load_models({
         'building'  : ("UNET_SENET154",     0.39,  "input",   "sigmoid"),
-        'vegetation': ("UNET_New_Veg_Ndvi", 0.25,  "input_1", "conv2d_41"),
+        'vegetation': ("UNET_Combined_Veg", 0.25,  "input_1", "conv2d_41"),
         'water'     : ("UNET_New_WB",       0.75,  "input_1", "conv2d_41"),
     })
 
@@ -477,12 +476,12 @@ def main():
     )
     parser.add_argument(
         '--input_dir',
-        default="/media/vassarml/combined/Praneeth/Assam/HRSI_15CM_KAMRUP",
+        default="/media/vassarml/combined/Praneeth/Assam/sample",
         help='Folder containing input BGRN TIF files'
     )
     parser.add_argument(
         '--output_dir',
-        default="/media/vassarml/combined/Praneeth/Assam/output",
+        default="/media/vassarml/combined/Praneeth/Assam/sample_output",
         help='Root output folder — subfolders with_downsampling/ and without_downsampling/ will be created inside'
     )
     parser.add_argument(

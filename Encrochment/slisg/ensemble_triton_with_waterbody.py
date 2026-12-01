@@ -4,7 +4,7 @@ import sys
 from rasterio import features
 from shapely.geometry import shape, box
 import geopandas as gpd
-from ensemble_triton_predictor_with_waterbody import EnsemblePredictor
+from ensemble_triton_predictor_waterbody import EnsemblePredictor
 import os
 from skimage import io
 from osgeo import gdal
