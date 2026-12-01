@@ -326,6 +326,19 @@ def run_inference(preprocessed_path, output_tif_path, config_path, model_key='bu
     model_info  = predictor.models[model_key]
     threshold   = predictor.thresholds[model_key]
 
+    # For vegetation: compute scene-level global stats before tiling.
+    # preprocess_tile_for_vegetation_5ch() needs these so that per-tile
+    # normalization is consistent across the whole image (avoids spurious
+    # vegetation detections over flat/water tiles).
+    global_stats = None
+    if model_key == 'vegetation':
+        with rasterio.open(preprocessed_path) as src:
+            full_image = src.read()                              # (4, H, W)
+            full_image = np.transpose(full_image, (1, 2, 0))    # (H, W, 4)
+        valid_mask   = np.any(full_image > 0, axis=-1)          # (H, W)
+        global_stats = predictor.compute_global_stats(full_image, valid_mask)
+        del full_image                                           # free memory
+
     print(f"  Image  : {original_shape[1]} × {original_shape[0]} px")
     print(f"  Tiles  : ~{total_tiles}  ({n_h} rows × {n_w} cols, "
           f"tile={predictor.tile_size}, overlap={predictor.overlap})")
@@ -338,11 +351,16 @@ def run_inference(preprocessed_path, output_tif_path, config_path, model_key='bu
 
     for tile, position in tqdm(tile_gen, total=total_tiles, desc="  Predicting"):
 
-        # normalize_tile() — percentile normalization, processes bands 0,1,2 (R,G,B)
-        norm_tile = predictor.normalize_tile(tile)              # → (256, 256, 3)
+        # Normalize tile according to model type:
+        #   building   → normalize_tile()                    → (256, 256, 3) RGB
+        #   vegetation → preprocess_tile_for_vegetation_5ch() → (256, 256, 5) RGB+NIR+NDVI
+        if model_key == 'vegetation':
+            norm_tile = predictor.preprocess_tile_for_vegetation_5ch(tile, global_stats)
+        else:
+            norm_tile = predictor.normalize_tile(tile)
 
         # apply_augmentation() — 10 TTA variants
-        augmented = predictor.apply_augmentation(norm_tile)     # → (10, 256, 256, 3)
+        augmented = predictor.apply_augmentation(norm_tile)     # → (10, 256, 256, C)
 
         # Triton inference using predictor.client set up in __init__
         aug_preds = []
