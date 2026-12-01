@@ -50,11 +50,16 @@ import os
 import sys
 import glob
 import argparse
+import subprocess
+import time
 import numpy as np
 import rasterio
-from rasterio.enums import Resampling
+from osgeo import gdal    # for band reorder (gdal.Translate) + exact resampling (gdal.Warp)
 import tritonclient.http as triton_client
 from tqdm import tqdm
+
+# Tell GDAL to raise Python exceptions instead of silent failures
+gdal.UseExceptions()
 
 # ── Import from existing files ──────────────────────────────────────────────
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -74,69 +79,213 @@ SRC_GREEN = 2
 SRC_BLUE  = 1
 SRC_NIR   = 4
 
+# ── Triton server settings ────────────────────────────────────────────────────
+TRITON_URL        = "localhost:8000"
+TRITON_IMAGE      = "nvcr.io/nvidia/tritonserver:24.01-py3"
+MODEL_REPO_PATH   = "/media/vassarml/combined/luis/modelDeployement/models"
+TRITON_STARTUP_TIMEOUT = 120   # seconds to wait for server to come up
+
+# Models that must be ready before inference starts
+REQUIRED_MODELS   = [
+    "UNET_SENET154",        # Buildings
+    "UNET_New_Veg_Ndvi",    # Vegetation
+    "UNET_New_WB",          # Water bodies
+]
+
+# Resampling methods to run when downsampling is ON
+# Format: (folder_name, gdal_alg_name)
+# GDAL "near" = nearest neighbor — fastest, picks the single closest input pixel
+RESAMPLE_METHODS  = [
+    ("nearest",  "near"),
+]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Triton server — auto start if not running
+# ─────────────────────────────────────────────────────────────────────────────
+def ensure_triton_running():
+    """
+    Step 1 : Check if Triton is already running at TRITON_URL.
+    Step 2 : If not, start it automatically using Docker.
+    Step 3 : Poll until the server and all REQUIRED_MODELS are ready.
+
+    The Docker command run internally is equivalent to:
+      docker run --gpus=1 --rm \\
+        -p 8000:8000 -p 8001:8001 -p 8002:8002 \\
+        -v <MODEL_REPO_PATH>:/models \\
+        <TRITON_IMAGE> \\
+        tritonserver --model-repository=/models
+    """
+
+    def server_ready():
+        try:
+            c = triton_client.InferenceServerClient(url=TRITON_URL)
+            return c.is_server_ready()
+        except Exception:
+            return False
+
+    def model_ready(model_name):
+        try:
+            c = triton_client.InferenceServerClient(url=TRITON_URL)
+            return c.is_model_ready(model_name)
+        except Exception:
+            return False
+
+    # ── Check if already running ──────────────────────────────────────────────
+    if server_ready():
+        print(f"[Triton] Server already running at {TRITON_URL}")
+        all_ready = True
+        for model in REQUIRED_MODELS:
+            if model_ready(model):
+                print(f"[Triton] Model '{model}' ✓ ready")
+            else:
+                print(f"[Triton] Model '{model}' ✗ not ready — will wait...")
+                all_ready = False
+
+        if all_ready:
+            return   # nothing to do — server and models are up
+
+    else:
+        # ── Start Docker container ────────────────────────────────────────────
+        print(f"[Triton] Server not running. Starting Docker container...")
+        print(f"[Triton] Model repo : {MODEL_REPO_PATH}")
+        print(f"[Triton] Image      : {TRITON_IMAGE}")
+
+        docker_cmd = [
+            "docker", "run",
+            "--gpus=1",
+            "--rm",
+            "-d",                                   # -d = detached (background)
+            "-p", "8000:8000",
+            "-p", "8001:8001",
+            "-p", "8002:8002",
+            "-v", f"{MODEL_REPO_PATH}:/models",
+            TRITON_IMAGE,
+            "tritonserver",
+            "--model-repository=/models"
+        ]
+
+        result = subprocess.run(docker_cmd, capture_output=True, text=True)
+
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"Failed to start Triton Docker container.\n"
+                f"Error: {result.stderr.strip()}\n"
+                f"Make sure Docker is installed and you have GPU access."
+            )
+
+        container_id = result.stdout.strip()
+        print(f"[Triton] Container started  (ID: {container_id[:12]})")
+
+    # ── Poll until server is ready ────────────────────────────────────────────
+    print(f"[Triton] Waiting for server to be ready (timeout={TRITON_STARTUP_TIMEOUT}s)...")
+    deadline = time.time() + TRITON_STARTUP_TIMEOUT
+
+    while time.time() < deadline:
+        if server_ready():
+            print(f"[Triton] Server is up!")
+            break
+        time.sleep(3)
+    else:
+        raise RuntimeError(
+            f"[Triton] Server did not become ready within {TRITON_STARTUP_TIMEOUT}s. "
+            f"Check Docker logs: docker logs <container_id>"
+        )
+
+    # ── Poll until all required models are ready ──────────────────────────────
+    for model in REQUIRED_MODELS:
+        print(f"[Triton] Waiting for model '{model}'...")
+        while time.time() < deadline:
+            if model_ready(model):
+                print(f"[Triton] Model '{model}' ✓ ready")
+                break
+            time.sleep(3)
+        else:
+            raise RuntimeError(
+                f"[Triton] Model '{model}' did not become ready within "
+                f"{TRITON_STARTUP_TIMEOUT}s."
+            )
+
+    print(f"[Triton] All models ready. Proceeding with inference.\n")
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Preprocessing — band reorder (always) + optional resample
 # ─────────────────────────────────────────────────────────────────────────────
-def preprocess_raster(input_path, output_path, downsample=True):
+def preprocess_raster(input_path, output_path, downsample=True, resample_alg="average"):
     """
-    Read BGRN TIF, reorder bands to RGBN, optionally resample to 0.5m.
-    Saves a 4-band GeoTIFF.
+    Reorder bands BGRN → RGBN and optionally resample to exactly 0.5m.
 
-    Args:
-        input_path  : path to source BGRN TIF
-        output_path : path to save the preprocessed TIF
-        downsample  : True  → resample to TARGET_RES (0.5m)
-                      False → keep original resolution (0.15m), only reorder bands
+    Two-step GDAL pipeline:
+      Step 1 — gdal.Translate : reorder bands  BGRN → RGBN
+                                 written to GDAL in-memory filesystem (/vsimem/)
+                                 so no temp file is written to disk
+      Step 2 — gdal.Warp      : resample to exactly TARGET_RES (0.5m) in map units
+                                 uses -tr 0.5 0.5 equivalent which forces the output
+                                 pixel size to exactly 0.5m × 0.5m in metres
+                                 NOT computed from pixel ratios (avoids the 0.45 issue)
+
+    Why gdalwarp instead of rasterio out_shape?
+      rasterio computes output dimensions from a scale factor:
+        out_w = int(round(16384 × 0.30)) = 4915
+        actual pixel size = 0.15 × (16384/4915) = 0.50006m  ← not exactly 0.5m
+      gdal.Warp with xRes=0.5, yRes=0.5 enforces the pixel size in map units:
+        output extent stays the same, pixel size is locked to exactly 0.5m × 0.5m
 
     Why 4 bands in output?
-        EnsemblePredictor._create_tile_generator() reads exactly 4 bands.
-        normalize_tile() then processes bands 0,1,2 (R,G,B) and skips band 3 (NIR).
-        So the model receives Red, Green, Blue — which is what it was trained on.
+      EnsemblePredictor._create_tile_generator() reads exactly 4 bands.
+      normalize_tile() processes bands 0,1,2 (R,G,B) and skips band 3 (NIR).
     """
-    with rasterio.open(input_path) as src:
-        src_res = abs(src.transform.a)   # original pixel size in metres
+    ds_in = gdal.Open(input_path)
+    src_res = ds_in.GetGeoTransform()[1]   # pixel width in map units (metres)
+    src_w   = ds_in.RasterXSize
+    src_h   = ds_in.RasterYSize
+    ds_in   = None                         # close dataset
 
-        if downsample:
-            scale = src_res / TARGET_RES                            # e.g. 0.15/0.5 = 0.30
-            out_w = max(1, int(round(src.width  * scale)))
-            out_h = max(1, int(round(src.height * scale)))
-            out_res = TARGET_RES
-        else:
-            out_w   = src.width
-            out_h   = src.height
-            out_res = src_res                                        # keep original
+    print(f"  Input  : {src_w} × {src_h} px  |  {src_res:.4f} m/px  |  band order BGRN")
 
-        print(f"  Input  : {src.width} × {src.height} px  |  {src_res:.4f} m/px")
+    # ── Step 1: Band reorder BGRN → RGBN using gdal.Translate ────────────────
+    # /vsimem/ is GDAL's virtual in-memory filesystem — no disk write needed
+    mem_path = "/vsimem/temp_rgbn.tif"
+
+    gdal.Translate(
+        mem_path,
+        input_path,
+        bandList        = [SRC_RED, SRC_GREEN, SRC_BLUE, SRC_NIR],  # 3,2,1,4
+        format          = "GTiff",
+    )
+
+    # ── Step 2: Resample to exactly TARGET_RES using gdal.Warp ───────────────
+    if downsample:
+        gdal.Warp(
+            output_path,
+            mem_path,
+            xRes            = TARGET_RES,       # exactly 0.5m in map units
+            yRes            = TARGET_RES,       # exactly 0.5m in map units
+            resampleAlg     = resample_alg,     # "average" / "bilinear" / "near"
+            format          = "GTiff",
+            creationOptions = ["COMPRESS=LZW"],
+        )
+        # Verify actual output pixel size
+        ds_out  = gdal.Open(output_path)
+        out_res = ds_out.GetGeoTransform()[1]
+        out_w   = ds_out.RasterXSize
+        out_h   = ds_out.RasterYSize
+        ds_out  = None
         print(f"  Output : {out_w} × {out_h} px  |  {out_res:.4f} m/px  |  band order RGBN")
 
-        image = src.read(
-            [SRC_RED, SRC_GREEN, SRC_BLUE, SRC_NIR],   # reorder: BGRN → RGBN
-            out_shape  = (4, out_h, out_w),
-            resampling = Resampling.average             # average is best for downsampling
+    else:
+        # No resampling — just save the band-reordered file at original resolution
+        gdal.Translate(
+            output_path,
+            mem_path,
+            format          = "GTiff",
+            creationOptions = ["COMPRESS=LZW"],
         )
-        # image shape: (4, out_h, out_w)
+        print(f"  Output : {src_w} × {src_h} px  |  {src_res:.4f} m/px  |  band order RGBN")
 
-        new_transform = src.transform * src.transform.scale(
-            src.width  / out_w,
-            src.height / out_h
-        )
-
-        profile = src.profile.copy()
-        profile.update({
-            'count'    : 4,
-            'width'    : out_w,
-            'height'   : out_h,
-            'transform': new_transform,
-            'dtype'    : 'uint8',
-            'compress' : 'lzw',
-            'driver'   : 'GTiff',
-        })
-        for key in ['jpegquality', 'jpegtablesmode', 'photometric']:
-            profile.pop(key, None)
-
-        with rasterio.open(output_path, 'w', **profile) as dst:
-            dst.write(image)
+    # Clean up the in-memory file
+    gdal.Unlink(mem_path)
 
     print(f"  Saved  : {output_path}")
 
@@ -159,7 +308,9 @@ def run_inference(preprocessed_path, output_tif_path, config_path, threshold=0.3
     """
     predictor = EnsemblePredictor(config_path=config_path)
     predictor.load_models({
-        'building': ("UNET_SENET154", threshold, "input", "sigmoid")
+        'building'  : ("UNET_SENET154",     0.39,  "input",   "sigmoid"),
+        'vegetation': ("UNET_New_Veg_Ndvi", 0.25,  "input_1", "conv2d_41"),
+        'water'     : ("UNET_New_WB",       0.75,  "input_1", "conv2d_41"),
     })
 
     with rasterio.open(preprocessed_path) as src:
@@ -250,39 +401,48 @@ def run_inference(preprocessed_path, output_tif_path, config_path, threshold=0.3
 def process_one_file(input_tif, dir_with_ds, dir_without_ds,
                      config_path, threshold, min_area):
     """
-    Runs the full pipeline on a single TIF file, twice:
-      Mode 1 — with downsampling    → saves to dir_with_ds
-      Mode 2 — without downsampling → saves to dir_without_ds
+    Runs the full pipeline on a single TIF file for each mode:
+      Mode 1 — with downsampling    → 3 resampling methods (average/bilinear/nearest)
+      Mode 2 — without downsampling → band reorder only, keeps 0.15m
     """
-    base = os.path.splitext(os.path.basename(input_tif))[0]
+    base    = os.path.splitext(os.path.basename(input_tif))[0]
+    results = {'file': base, 'without_ds': None}
 
-    # ── Mode 1 : With downsampling (0.15m → 0.5m) ────────────────────────────
+    # ── Mode 1 : With downsampling — loop through all 3 resampling methods ────
+    for folder_name, gdal_alg in RESAMPLE_METHODS:
+
+        print(f"\n{'─' * 60}")
+        print(f"[{base}]  WITH DOWNSAMPLING  |  resample = {folder_name.upper()}")
+        print(f"{'─' * 60}")
+
+        # Each method gets its own subfolder inside with_downsampling/
+        method_dir = os.path.join(dir_with_ds, folder_name)
+        os.makedirs(method_dir, exist_ok=True)
+
+        pre  = os.path.join(method_dir, f"{base}_RGBN_0.5m_{folder_name}.tif")
+        tif  = os.path.join(method_dir, f"{base}_buildings.tif")
+        shp  = os.path.join(method_dir, f"{base}_buildings.shp")
+
+        print(f"\n  -- Preprocess  (resampleAlg='{gdal_alg}') --")
+        preprocess_raster(input_tif, pre, downsample=True, resample_alg=gdal_alg)
+
+        print(f"\n  -- Inference --")
+        run_inference(pre, tif, config_path, threshold)
+
+        print(f"\n  -- Vectorize --")
+        count = vectorize_buildings(
+            raster_path      = tif,
+            output_shapefile = shp,
+            building_class   = 1,
+            min_area         = min_area
+        )
+        print(f"  Buildings detected : {count}")
+
+        results[f"ds_{folder_name}"] = count
+
+    # ── Mode 2 : Without downsampling (band reorder only, keep 0.15m) ─────────
     print(f"\n{'─' * 60}")
-    print(f"[{base}]  MODE 1 : WITH DOWNSAMPLING  (0.15m → {TARGET_RES}m)")
-    print(f"{'─' * 60}")
-
-    pre_ds  = os.path.join(dir_with_ds, f"{base}_RGBN_0.5m.tif")
-    tif_ds  = os.path.join(dir_with_ds, f"{base}_buildings.tif")
-    shp_ds  = os.path.join(dir_with_ds, f"{base}_buildings.shp")
-
-    print(f"\n  -- Preprocess --")
-    preprocess_raster(input_tif, pre_ds, downsample=True)
-
-    print(f"\n  -- Inference --")
-    run_inference(pre_ds, tif_ds, config_path, threshold)
-
-    print(f"\n  -- Vectorize (vectorize_buildings from ensemble_triton_with_waterbody.py) --")
-    count_ds = vectorize_buildings(
-        raster_path      = tif_ds,
-        output_shapefile = shp_ds,
-        building_class   = 1,
-        min_area         = min_area
-    )
-    print(f"  Buildings detected : {count_ds}")
-
-    # ── Mode 2 : Without downsampling (keep 0.15m, only band reorder) ─────────
-    print(f"\n{'─' * 60}")
-    print(f"[{base}]  MODE 2 : WITHOUT DOWNSAMPLING  (keep 0.15m)")
+    print(f"[{base}]  WITHOUT DOWNSAMPLING  (keep 0.15m, band reorder only)")
     print(f"{'─' * 60}")
 
     pre_nods = os.path.join(dir_without_ds, f"{base}_RGBN_0.15m.tif")
@@ -295,7 +455,7 @@ def process_one_file(input_tif, dir_with_ds, dir_without_ds,
     print(f"\n  -- Inference --")
     run_inference(pre_nods, tif_nods, config_path, threshold)
 
-    print(f"\n  -- Vectorize (vectorize_buildings from ensemble_triton_with_waterbody.py) --")
+    print(f"\n  -- Vectorize --")
     count_nods = vectorize_buildings(
         raster_path      = tif_nods,
         output_shapefile = shp_nods,
@@ -303,16 +463,9 @@ def process_one_file(input_tif, dir_with_ds, dir_without_ds,
         min_area         = min_area
     )
     print(f"  Buildings detected : {count_nods}")
+    results['without_ds'] = count_nods
 
-    return {
-        'file'                   : base,
-        'with_ds_buildings'      : count_ds,
-        'without_ds_buildings'   : count_nods,
-        'with_ds_raster'         : tif_ds,
-        'without_ds_raster'      : tif_nods,
-        'with_ds_shp'            : shp_ds,
-        'without_ds_shp'         : shp_nods,
-    }
+    return results
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -384,6 +537,12 @@ def main():
     print(f"  with_downsampling/    → {dir_with_ds}")
     print(f"  without_downsampling/ → {dir_without_ds}")
 
+    # ── Ensure Triton server is running before touching any TIF ───────────────
+    print(f"\n{'=' * 60}")
+    print("TRITON SERVER CHECK")
+    print(f"{'=' * 60}")
+    ensure_triton_running()
+
     # ── Process each TIF file ─────────────────────────────────────────────────
     all_results = []
     for idx, tif_path in enumerate(tif_files, 1):
@@ -402,14 +561,17 @@ def main():
         all_results.append(result)
 
     # ── Final summary ─────────────────────────────────────────────────────────
-    print(f"\n{'=' * 60}")
-    print("SUMMARY")
-    print(f"{'=' * 60}")
-    print(f"{'File':<45}  {'With DS':>10}  {'Without DS':>12}")
-    print(f"{'─' * 45}  {'─' * 10}  {'─' * 12}")
+    print(f"\n{'=' * 65}")
+    print("SUMMARY  — building polygon count per file")
+    print(f"{'=' * 65}")
+    print(f"{'File':<45}  {'Nearest (0.5m)':>14}  {'No DS (0.15m)':>13}")
+    print(f"{'─' * 45}  {'─' * 14}  {'─' * 13}")
     for r in all_results:
-        print(f"{r['file']:<45}  {r['with_ds_buildings']:>10}  {r['without_ds_buildings']:>12}")
-    print(f"\n  Columns = number of building polygons detected")
+        print(
+            f"{r['file']:<45}"
+            f"  {r.get('ds_nearest', 'N/A'):>14}"
+            f"  {r.get('without_ds', 'N/A'):>13}"
+        )
     print(f"\nAll outputs saved under: {args.output_dir}")
 
 
