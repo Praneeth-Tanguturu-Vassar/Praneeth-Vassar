@@ -65,7 +65,6 @@ gdal.UseExceptions()
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from ensemble_triton_predictor_waterbody import EnsemblePredictor   # predictor class
-from ensemble_triton_with_waterbody import vectorize_buildings       # vectorize function
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Constants
@@ -417,12 +416,54 @@ def run_inference(preprocessed_path, output_tif_path, config_path, model_key='bu
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Merge building + vegetation binary masks into one multi-class TIF
+# ─────────────────────────────────────────────────────────────────────────────
+def merge_class_masks(building_tif, vegetation_tif, output_tif):
+    """
+    Combines two binary masks into a single classified TIF:
+      0 = background
+      1 = building    (buildings take priority over vegetation on overlap)
+      2 = vegetation
+
+    Args:
+        building_tif   : path to binary building raster  (1=building,   0=bg)
+        vegetation_tif : path to binary vegetation raster (1=vegetation, 0=bg)
+        output_tif     : path to write the combined class raster
+    """
+    with rasterio.open(building_tif) as src:
+        bld   = src.read(1)          # (H, W)  uint8
+        profile = src.profile.copy()
+
+    with rasterio.open(vegetation_tif) as src:
+        veg = src.read(1)            # (H, W)  uint8
+
+    combined = np.zeros_like(bld, dtype=np.uint8)   # 0 = background
+    combined[veg == 1] = 2                           # vegetation
+    combined[bld == 1] = 1                           # building (wins on overlap)
+
+    profile.update({
+        'count'  : 1,
+        'dtype'  : 'uint8',
+        'nodata' : 255,
+        'compress': 'lzw',
+    })
+    for key in ['jpegquality', 'jpegtablesmode', 'photometric']:
+        profile.pop(key, None)
+
+    with rasterio.open(output_tif, 'w', **profile) as dst:
+        dst.write(combined, 1)
+        dst.update_tags(CLASSES="0=Background, 1=Building, 2=Vegetation")
+
+    print(f"  Combined raster saved : {output_tif}")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Mode 1 — WITH downsampling (resample 0.15m → 0.5m, then infer)
 # ─────────────────────────────────────────────────────────────────────────────
-def process_with_downsampling(input_tif, dir_with_ds, config_path, min_area):
+def process_with_downsampling(input_tif, dir_with_ds, config_path):
     """
     For one TIF: preprocess to 0.5m, run building + vegetation inference,
-    vectorize both. Called for ALL files before without_downsampling starts.
+    merge into combined TIF. Called for ALL files before without_downsampling.
     """
     base = os.path.splitext(os.path.basename(input_tif))[0]
     result = {'file': base}
@@ -436,11 +477,10 @@ def process_with_downsampling(input_tif, dir_with_ds, config_path, min_area):
         method_dir = os.path.join(dir_with_ds, folder_name)
         os.makedirs(method_dir, exist_ok=True)
 
-        pre     = os.path.join(method_dir, f"{base}_RGBN_0.5m_{folder_name}.tif")
-        tif     = os.path.join(method_dir, f"{base}_buildings.tif")
-        shp     = os.path.join(method_dir, f"{base}_buildings.shp")
-        veg_tif = os.path.join(method_dir, f"{base}_vegetation.tif")
-        veg_shp = os.path.join(method_dir, f"{base}_vegetation.shp")
+        pre      = os.path.join(method_dir, f"{base}_RGBN_0.5m_{folder_name}.tif")
+        tif      = os.path.join(method_dir, f"{base}_buildings.tif")
+        veg_tif  = os.path.join(method_dir, f"{base}_vegetation.tif")
+        combined = os.path.join(method_dir, f"{base}_combined.tif")
 
         print(f"\n  -- Preprocess  (resampleAlg='{gdal_alg}') --")
         preprocess_raster(input_tif, pre, downsample=True, resample_alg=gdal_alg)
@@ -448,29 +488,13 @@ def process_with_downsampling(input_tif, dir_with_ds, config_path, min_area):
         print(f"\n  -- Inference (Buildings) --")
         run_inference(pre, tif, config_path, model_key='building')
 
-        print(f"\n  -- Vectorize Buildings --")
-        count = vectorize_buildings(
-            raster_path      = tif,
-            output_shapefile = shp,
-            building_class   = 1,
-            min_area         = min_area
-        )
-        print(f"  Buildings detected : {count}")
-
         print(f"\n  -- Inference (Vegetation) --")
         run_inference(pre, veg_tif, config_path, model_key='vegetation')
 
-        print(f"\n  -- Vectorize Vegetation --")
-        veg_count = vectorize_buildings(
-            raster_path      = veg_tif,
-            output_shapefile = veg_shp,
-            building_class   = 1,
-            min_area         = min_area
-        )
-        print(f"  Vegetation patches detected : {veg_count}")
+        print(f"\n  -- Merge (Buildings + Vegetation) --")
+        merge_class_masks(tif, veg_tif, combined)
 
-        result[f"ds_{folder_name}_buildings"]  = count
-        result[f"ds_{folder_name}_vegetation"] = veg_count
+        result[f"ds_{folder_name}"] = combined
 
     return result
 
@@ -478,10 +502,10 @@ def process_with_downsampling(input_tif, dir_with_ds, config_path, min_area):
 # ─────────────────────────────────────────────────────────────────────────────
 # Mode 2 — WITHOUT downsampling (band reorder only, keep 0.15m, then infer)
 # ─────────────────────────────────────────────────────────────────────────────
-def process_without_downsampling(input_tif, dir_without_ds, config_path, min_area):
+def process_without_downsampling(input_tif, dir_without_ds, config_path):
     """
     For one TIF: band reorder only (keep 0.15m), run building + vegetation
-    inference, vectorize both. Called for ALL files after with_downsampling.
+    inference, merge into combined TIF. Called for ALL files after with_downsampling.
     """
     base = os.path.splitext(os.path.basename(input_tif))[0]
 
@@ -489,11 +513,10 @@ def process_without_downsampling(input_tif, dir_without_ds, config_path, min_are
     print(f"[{base}]  WITHOUT DOWNSAMPLING  (keep 0.15m, band reorder only)")
     print(f"{'─' * 60}")
 
-    pre_nods     = os.path.join(dir_without_ds, f"{base}_RGBN_0.15m.tif")
-    tif_nods     = os.path.join(dir_without_ds, f"{base}_buildings.tif")
-    shp_nods     = os.path.join(dir_without_ds, f"{base}_buildings.shp")
-    veg_tif_nods = os.path.join(dir_without_ds, f"{base}_vegetation.tif")
-    veg_shp_nods = os.path.join(dir_without_ds, f"{base}_vegetation.shp")
+    pre_nods      = os.path.join(dir_without_ds, f"{base}_RGBN_0.15m.tif")
+    tif_nods      = os.path.join(dir_without_ds, f"{base}_buildings.tif")
+    veg_tif_nods  = os.path.join(dir_without_ds, f"{base}_vegetation.tif")
+    combined_nods = os.path.join(dir_without_ds, f"{base}_combined.tif")
 
     print(f"\n  -- Preprocess --")
     preprocess_raster(input_tif, pre_nods, downsample=False)
@@ -501,31 +524,13 @@ def process_without_downsampling(input_tif, dir_without_ds, config_path, min_are
     print(f"\n  -- Inference (Buildings) --")
     run_inference(pre_nods, tif_nods, config_path, model_key='building')
 
-    print(f"\n  -- Vectorize Buildings --")
-    count_nods = vectorize_buildings(
-        raster_path      = tif_nods,
-        output_shapefile = shp_nods,
-        building_class   = 1,
-        min_area         = min_area
-    )
-    print(f"  Buildings detected : {count_nods}")
-
     print(f"\n  -- Inference (Vegetation) --")
     run_inference(pre_nods, veg_tif_nods, config_path, model_key='vegetation')
 
-    print(f"\n  -- Vectorize Vegetation --")
-    veg_count_nods = vectorize_buildings(
-        raster_path      = veg_tif_nods,
-        output_shapefile = veg_shp_nods,
-        building_class   = 1,
-        min_area         = min_area
-    )
-    print(f"  Vegetation patches detected : {veg_count_nods}")
+    print(f"\n  -- Merge (Buildings + Vegetation) --")
+    merge_class_masks(tif_nods, veg_tif_nods, combined_nods)
 
-    return {
-        'without_ds_buildings' : count_nods,
-        'without_ds_vegetation': veg_count_nods,
-    }
+    return {'without_ds_combined': combined_nods}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -537,30 +542,18 @@ def main():
     )
     parser.add_argument(
         '--input_dir',
-        default="/media/vassarml/combined/Praneeth/Assam/sample",
+        default="/media/vassarml/combined/Praneeth/Assam/HRSI_15CM_KAMRUP(M)",
         help='Folder containing input BGRN TIF files'
     )
     parser.add_argument(
         '--output_dir',
-        default="/media/vassarml/combined/Praneeth/Assam/sample_output",
+        default="/media/vassarml/combined/Praneeth/Assam/output",
         help='Root output folder — subfolders with_downsampling/ and without_downsampling/ will be created inside'
     )
     parser.add_argument(
         '--config',
         default=os.path.join(os.path.dirname(os.path.abspath(__file__)), 'config.yaml'),
         help='Path to config.yaml (default: same folder as this script)'
-    )
-    parser.add_argument(
-        '--threshold',
-        type=float,
-        default=0.39,
-        help='Building confidence threshold (default: 0.39)'
-    )
-    parser.add_argument(
-        '--min_area',
-        type=float,
-        default=15.0,
-        help='Min building polygon area in m² (default: 15.0)'
     )
     args = parser.parse_args()
 
@@ -617,7 +610,6 @@ def main():
             input_tif   = tif_path,
             dir_with_ds = dir_with_ds,
             config_path = args.config,
-            min_area    = args.min_area
         )
         all_results.append(result)
 
@@ -634,24 +626,19 @@ def main():
             input_tif      = tif_path,
             dir_without_ds = dir_without_ds,
             config_path    = args.config,
-            min_area       = args.min_area
         )
         result.update(nods)
 
     # ── Final summary ─────────────────────────────────────────────────────────
-    print(f"\n{'=' * 90}")
-    print("SUMMARY  — polygon count per file")
-    print(f"{'=' * 90}")
-    print(f"{'File':<45}  {'Bldg 0.5m':>9}  {'Veg 0.5m':>8}  {'Bldg 0.15m':>10}  {'Veg 0.15m':>9}")
-    print(f"{'─' * 45}  {'─' * 9}  {'─' * 8}  {'─' * 10}  {'─' * 9}")
+    print(f"\n{'=' * 70}")
+    print("SUMMARY  — combined TIF files written")
+    print(f"{'=' * 70}")
     for r in all_results:
-        print(
-            f"{r['file']:<45}"
-            f"  {r.get('ds_nearest_buildings',  'N/A'):>9}"
-            f"  {r.get('ds_nearest_vegetation', 'N/A'):>8}"
-            f"  {r.get('without_ds_buildings',  'N/A'):>10}"
-            f"  {r.get('without_ds_vegetation', 'N/A'):>9}"
-        )
+        print(f"\n  {r['file']}")
+        if 'ds_nearest' in r:
+            print(f"    with_ds    : {r['ds_nearest']}")
+        if 'without_ds_combined' in r:
+            print(f"    without_ds : {r['without_ds_combined']}")
     print(f"\nAll outputs saved under: {args.output_dir}")
 
 
