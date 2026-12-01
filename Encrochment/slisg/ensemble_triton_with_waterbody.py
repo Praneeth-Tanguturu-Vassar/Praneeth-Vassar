@@ -27,19 +27,8 @@ import gc
 import rasterio.windows
 import math
 
-# Database Import
-try:
-    sys.path.append('/home/vassarlabs/PythonScripts/AIMLDL/LuisStack')
-    from DATABASE.DBSERVICES.BusinessDB import BusinessSchema
-
-    DB_AVAILABLE = True
-    print("[DEBUG] BusinessDB imported successfully — DB_AVAILABLE = True")
-except ImportError as e:
-    print(f"WARNING: BusinessDB module not found. DB Insert will be skipped. ImportError: {e}")
-    DB_AVAILABLE = False
-
-print(f"[DEBUG] BusinessSchema has 'update_progress' method: "
-      f"{hasattr(BusinessSchema, 'update_progress') if DB_AVAILABLE else 'N/A (DB not available)'}")
+DB_AVAILABLE = False
+BusinessSchema = None
 
 
 def report_progress(file_uuid, action_id, pct, msg=""):
