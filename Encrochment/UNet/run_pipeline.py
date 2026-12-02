@@ -87,6 +87,7 @@ CONFIG = {
     "overlap": 128,
     "tta": True,
     "save_confidence": False,
+    "save_mosaic": True,
 }
 
 
@@ -159,7 +160,7 @@ def main():
         from Inference import predict_path
         predict_path(cfg["checkpoint"], cfg["predict_input"], cfg["predict_output"],
                      tile=cfg["tile"], overlap=cfg["overlap"], tta=cfg["tta"],
-                     save_confidence=cfg["save_confidence"])
+                     save_confidence=cfg["save_confidence"], save_mosaic=cfg["save_mosaic"])
 
 
 if __name__ == "__main__":

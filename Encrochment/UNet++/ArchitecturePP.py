@@ -4,7 +4,7 @@ ArchitecturePP.py
 UNet++ model definition for 4-band (Blue, Green, Red, NIR) LULC segmentation.
 
 Input to the model : raw reflectance scaled to ~[0, 1]  -> (B, 4, H, W)
-                     band order: 1=Blue, 2=Green, 3=Red, 4=NIR
+                     band order: 1=Red, 2=Green, 3=Blue, 4=NIR
 Inside the model   : NDVI, NDWI and a Sobel edge band are
                      derived on the fly                    -> (B, 7, H, W)
                      then standardised with mean/std stored in the model
@@ -27,7 +27,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 # Position of each band in the input tensor (0-based). Raster band 1 = index 0.
-BAND_ORDER = {"blue": 0, "green": 1, "red": 2, "nir": 3}
+# Imagery is RGB+NIR: band1=Red, band2=Green, band3=Blue, band4=NIR
+BAND_ORDER = {"blue": 2, "green": 1, "red": 0, "nir": 3}
 NUM_INPUT_BANDS = 4
 FEATURE_NAMES = ["blue", "green", "red", "nir", "ndvi", "ndwi", "sobel"]
 NUM_FEATURES = len(FEATURE_NAMES)

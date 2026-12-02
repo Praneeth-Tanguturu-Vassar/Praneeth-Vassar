@@ -16,6 +16,7 @@ import os
 import numpy as np
 import rasterio
 import torch
+from rasterio.merge import merge
 from rasterio.windows import Window
 
 from ArchitecturePP import NUM_FEATURES, NUM_INPUT_BANDS, build_model
@@ -146,8 +147,43 @@ def predict_scene(model, ckpt, device, input_path, output_path,
     return output_path
 
 
+def mosaic_tifs(output_paths, mosaic_path):
+    """Merge a list of predicted TIF files into a single mosaic GeoTIFF."""
+    valid = [p for p in output_paths if _is_valid_tif(p)]
+    if not valid:
+        print("[mosaic] no valid files to mosaic")
+        return
+    datasets = [rasterio.open(p) for p in valid]
+    mosaic, transform = merge(datasets)
+    profile = datasets[0].profile.copy()
+    profile.update(height=mosaic.shape[1], width=mosaic.shape[2], transform=transform)
+    try:
+        colormap = datasets[0].colormap(1)
+    except Exception:
+        colormap = None
+    for ds in datasets:
+        ds.close()
+    with rasterio.open(mosaic_path, "w", **profile) as dst:
+        dst.write(mosaic)
+        if colormap:
+            dst.write_colormap(1, colormap)
+    print(f"[mosaic] saved -> {mosaic_path}")
+
+
+def _is_valid_tif(path):
+    """Return True if the file exists and can be opened without error."""
+    if not os.path.exists(path):
+        return False
+    try:
+        with rasterio.open(path) as src:
+            src.read(1)
+        return True
+    except Exception:
+        return False
+
+
 def predict_path(checkpoint_path, input_path, output_path, tile=512, overlap=128,
-                 tta=True, save_confidence=False):
+                 tta=True, save_confidence=False, save_mosaic=True):
     """input_path may be a single .tif or a folder of .tif files."""
     model, ckpt, device = load_model(checkpoint_path)
     if os.path.isdir(input_path):
@@ -159,13 +195,27 @@ def predict_path(checkpoint_path, input_path, output_path, tile=512, overlap=128
         for f in files:
             out = os.path.join(output_path,
                                os.path.splitext(os.path.basename(f))[0] + "_lulc_unetpp.tif")
+            if _is_valid_tif(out):
+                print(f"\n[skip] {os.path.basename(f)} -> output already exists and is valid")
+                outputs.append(out)
+                continue
+            if os.path.exists(out):
+                print(f"\n[retry] {os.path.basename(f)} -> output exists but is corrupted, re-predicting")
             print(f"\n{f}")
             outputs.append(predict_scene(model, ckpt, device, f, out, tile, overlap,
                                          tta, save_confidence))
+        if save_mosaic and outputs:
+            mosaic_path = os.path.join(output_path, "mosaic_lulc_unetpp.tif")
+            mosaic_tifs(outputs, mosaic_path)
         return outputs
     if os.path.isdir(output_path) or not output_path.lower().endswith((".tif", ".tiff")):
         os.makedirs(output_path, exist_ok=True)
         name = os.path.splitext(os.path.basename(input_path))[0] + "_lulc_unetpp.tif"
         output_path = os.path.join(output_path, name)
+    if _is_valid_tif(output_path):
+        print(f"[skip] output already exists and is valid: {output_path}")
+        return [output_path]
+    if os.path.exists(output_path):
+        print(f"[retry] output exists but is corrupted, re-predicting: {output_path}")
     return [predict_scene(model, ckpt, device, input_path, output_path, tile, overlap,
                           tta, save_confidence)]

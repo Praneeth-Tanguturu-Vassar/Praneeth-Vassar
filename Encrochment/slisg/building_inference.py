@@ -54,6 +54,7 @@ import subprocess
 import time
 import numpy as np
 import rasterio
+from rasterio.merge import merge as rasterio_merge
 from osgeo import gdal    # for band reorder (gdal.Translate) + exact resampling (gdal.Warp)
 import tritonclient.http as triton_client
 from tqdm import tqdm
@@ -65,6 +66,35 @@ gdal.UseExceptions()
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from ensemble_triton_predictor_waterbody import EnsemblePredictor   # predictor class
+
+
+def _is_valid_tif(path):
+    """Return True if file exists and can be opened without error."""
+    if not os.path.exists(path):
+        return False
+    try:
+        with rasterio.open(path) as src:
+            src.read(1)
+        return True
+    except Exception:
+        return False
+
+
+def mosaic_tifs(tif_paths, mosaic_path):
+    """Merge a list of TIF files into a single mosaic GeoTIFF."""
+    valid = [p for p in tif_paths if _is_valid_tif(p)]
+    if not valid:
+        print("[mosaic] no valid files to mosaic")
+        return
+    datasets = [rasterio.open(p) for p in valid]
+    mosaic, transform = rasterio_merge(datasets)
+    profile = datasets[0].profile.copy()
+    profile.update(height=mosaic.shape[1], width=mosaic.shape[2], transform=transform)
+    for ds in datasets:
+        ds.close()
+    with rasterio.open(mosaic_path, "w", **profile) as dst:
+        dst.write(mosaic)
+    print(f"[mosaic] saved -> {mosaic_path}")
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Constants
@@ -88,7 +118,6 @@ TRITON_STARTUP_TIMEOUT = 120   # seconds to wait for server to come up
 REQUIRED_MODELS   = [
     "UNET_SENET154",        # Buildings
     "UNET_Combined_Veg",    # Vegetation
-          # Water bodies
 ]
 
 # Resampling methods to run when downsampling is ON
@@ -482,6 +511,13 @@ def process_with_downsampling(input_tif, dir_with_ds, config_path):
         veg_tif  = os.path.join(method_dir, f"{base}_vegetation.tif")
         combined = os.path.join(method_dir, f"{base}_combined.tif")
 
+        if _is_valid_tif(combined):
+            print(f"\n  [skip] combined output already exists and is valid: {combined}")
+            result[f"ds_{folder_name}"] = combined
+            continue
+        if os.path.exists(combined):
+            print(f"\n  [retry] combined output is corrupted, re-running: {combined}")
+
         print(f"\n  -- Preprocess  (resampleAlg='{gdal_alg}') --")
         preprocess_raster(input_tif, pre, downsample=True, resample_alg=gdal_alg)
 
@@ -517,6 +553,12 @@ def process_without_downsampling(input_tif, dir_without_ds, config_path):
     tif_nods      = os.path.join(dir_without_ds, f"{base}_buildings.tif")
     veg_tif_nods  = os.path.join(dir_without_ds, f"{base}_vegetation.tif")
     combined_nods = os.path.join(dir_without_ds, f"{base}_combined.tif")
+
+    if _is_valid_tif(combined_nods):
+        print(f"\n  [skip] combined output already exists and is valid: {combined_nods}")
+        return {'without_ds_combined': combined_nods}
+    if os.path.exists(combined_nods):
+        print(f"\n  [retry] combined output is corrupted, re-running: {combined_nods}")
 
     print(f"\n  -- Preprocess --")
     preprocess_raster(input_tif, pre_nods, downsample=False)
@@ -628,6 +670,21 @@ def main():
             config_path    = args.config,
         )
         result.update(nods)
+
+    # ── Mosaic all combined TIFs ──────────────────────────────────────────────
+    print(f"\n{'=' * 60}")
+    print("MOSAIC — merging all combined TIFs into single files")
+    print(f"{'=' * 60}")
+
+    with_ds_combined = [r['ds_nearest'] for r in all_results if 'ds_nearest' in r]
+    if with_ds_combined:
+        mosaic_tifs(with_ds_combined,
+                    os.path.join(dir_with_ds, "nearest", "mosaic_combined.tif"))
+
+    without_ds_combined = [r['without_ds_combined'] for r in all_results if 'without_ds_combined' in r]
+    if without_ds_combined:
+        mosaic_tifs(without_ds_combined,
+                    os.path.join(dir_without_ds, "mosaic_combined.tif"))
 
     # ── Final summary ─────────────────────────────────────────────────────────
     print(f"\n{'=' * 70}")
