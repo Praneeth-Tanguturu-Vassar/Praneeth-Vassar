@@ -82,8 +82,8 @@ CONFIG = {
     "checkpoint": "checkpoints/assam_encroachment_unetpp_best.pt",
 
     # ---- Inference -----------------------------------------------------------
-    "predict_input":  "/home/praneeth/data/deployment/Enchrochment/IN/Assam/RGB_NIR",
-    "predict_output": "/home/praneeth/data/deployment/Enchrochment/IN/Assam/pred_unetpp",
+    "predict_input":  "/home/praneeth/data/deployment/Enchrochment/Guwahati_clips",
+    "predict_output": "/home/praneeth/data/deployment/Enchrochment/Guwahati_clips_output",
     "tile": 512,
     "overlap": 128,
     "tta": True,
