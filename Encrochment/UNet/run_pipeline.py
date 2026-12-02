@@ -88,6 +88,8 @@ CONFIG = {
     "tta": True,
     "save_confidence": False,
     "save_mosaic": True,
+    "sieve_size": 30,          # remove connected components smaller than this (pixels)
+    "sieve_connectivity": 4,   # 4 or 8 pixel connectivity
 }
 
 
@@ -160,7 +162,8 @@ def main():
         from Inference import predict_path
         predict_path(cfg["checkpoint"], cfg["predict_input"], cfg["predict_output"],
                      tile=cfg["tile"], overlap=cfg["overlap"], tta=cfg["tta"],
-                     save_confidence=cfg["save_confidence"], save_mosaic=cfg["save_mosaic"])
+                     save_confidence=cfg["save_confidence"], save_mosaic=cfg["save_mosaic"],
+                     sieve_size=cfg["sieve_size"], sieve_connectivity=cfg["sieve_connectivity"])
 
 
 if __name__ == "__main__":

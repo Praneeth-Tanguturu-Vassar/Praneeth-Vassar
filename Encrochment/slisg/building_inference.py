@@ -53,6 +53,7 @@ import argparse
 import subprocess
 import time
 import numpy as np
+import cv2
 import rasterio
 from rasterio.merge import merge as rasterio_merge
 from osgeo import gdal    # for band reorder (gdal.Translate) + exact resampling (gdal.Warp)
@@ -487,6 +488,80 @@ def merge_class_masks(building_tif, vegetation_tif, output_tif):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Sieve — remove small connected components, replace with majority neighbor
+# ─────────────────────────────────────────────────────────────────────────────
+SIEVE_MIN_SIZE   = 30   # pixels — components smaller than this are removed
+SIEVE_CONNECTIVITY = 4  # 4 or 8 pixel connectivity
+
+def _majority_neighbor(original_crop, component_mask, class_value, nodata):
+    kernel  = np.ones((3, 3), dtype=np.uint8)
+    dilated = cv2.dilate(component_mask.astype(np.uint8), kernel, iterations=1).astype(bool)
+    boundary = dilated & ~component_mask
+    boundary &= (original_crop != class_value)
+    if nodata is not None:
+        boundary &= (original_crop != nodata)
+    neighbors = original_crop[boundary]
+    if neighbors.size == 0:
+        return None
+    vals, counts = np.unique(neighbors, return_counts=True)
+    return vals[np.argmax(counts)]
+
+
+def sieve_combined(input_tif, output_tif,
+                   min_size=SIEVE_MIN_SIZE,
+                   connectivity=SIEVE_CONNECTIVITY):
+    """
+    Connected-component sieve on a classified raster.
+    Components smaller than min_size pixels are replaced by the
+    majority neighboring class. Saves result to output_tif.
+    """
+    with rasterio.open(input_tif) as src:
+        original = src.read(1).astype(np.int16)
+        profile  = src.profile.copy()
+        nodata   = src.nodata
+
+    output      = original.copy()
+    class_values = np.unique(original)
+    if nodata is not None:
+        class_values = class_values[class_values != int(nodata)]
+
+    removed = 0
+    for cls in class_values:
+        class_mask = (original == cls).astype(np.uint8)
+        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
+            class_mask, connectivity=connectivity
+        )
+        for cid in range(1, num_labels):
+            if stats[cid, cv2.CC_STAT_AREA] >= min_size:
+                continue
+            x  = stats[cid, cv2.CC_STAT_LEFT]
+            y  = stats[cid, cv2.CC_STAT_TOP]
+            w  = stats[cid, cv2.CC_STAT_WIDTH]
+            h  = stats[cid, cv2.CC_STAT_HEIGHT]
+            x0 = max(0, x - 1);  y0 = max(0, y - 1)
+            x1 = min(original.shape[1], x + w + 1)
+            y1 = min(original.shape[0], y + h + 1)
+            comp_crop = (labels[y0:y1, x0:x1] == cid)
+            repl = _majority_neighbor(original[y0:y1, x0:x1], comp_crop, cls, nodata)
+            if repl is not None:
+                output[y0:y1, x0:x1][comp_crop] = repl
+                removed += 1
+
+    profile.update({'dtype': 'uint8', 'compress': 'lzw'})
+    for key in ['jpegquality', 'jpegtablesmode', 'photometric']:
+        profile.pop(key, None)
+
+    with rasterio.open(output_tif, 'w', **profile) as dst:
+        dst.write(output.astype(np.uint8), 1)
+        dst.update_tags(CLASSES="0=Background, 1=Building, 2=Vegetation",
+                        SIEVE_MIN_SIZE=str(min_size),
+                        SIEVE_CONNECTIVITY=str(connectivity))
+
+    print(f"  Sieved raster saved  : {output_tif}  "
+          f"(components removed: {removed})")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Mode 1 — WITH downsampling (resample 0.15m → 0.5m, then infer)
 # ─────────────────────────────────────────────────────────────────────────────
 def process_with_downsampling(input_tif, dir_with_ds, config_path):
@@ -510,6 +585,7 @@ def process_with_downsampling(input_tif, dir_with_ds, config_path):
         tif      = os.path.join(method_dir, f"{base}_buildings.tif")
         veg_tif  = os.path.join(method_dir, f"{base}_vegetation.tif")
         combined = os.path.join(method_dir, f"{base}_combined.tif")
+        sieved   = os.path.join(method_dir, f"{base}_combined_sieved.tif")
 
         if _is_valid_tif(combined):
             print(f"\n  [skip] combined output already exists and is valid: {combined}")
@@ -530,7 +606,12 @@ def process_with_downsampling(input_tif, dir_with_ds, config_path):
         print(f"\n  -- Merge (Buildings + Vegetation) --")
         merge_class_masks(tif, veg_tif, combined)
 
-        result[f"ds_{folder_name}"] = combined
+        print(f"\n  -- Sieve --")
+        sieve_combined(combined, sieved)
+
+        result[f"ds_{folder_name}_rgbn"]     = pre
+        result[f"ds_{folder_name}_combined"] = combined
+        result[f"ds_{folder_name}_sieved"]   = sieved
 
     return result
 
@@ -655,36 +736,26 @@ def main():
         )
         all_results.append(result)
 
-    # ── PASS 2 : All files — WITHOUT downsampling ────────────────────────────
-    print(f"\n{'=' * 60}")
-    print("PASS 2 — WITHOUT DOWNSAMPLING  (all files)")
-    print(f"{'=' * 60}")
-
-    for idx, (tif_path, result) in enumerate(zip(tif_files, all_results), 1):
-        print(f"\n{'=' * 60}")
-        print(f"FILE {idx}/{len(tif_files)} : {os.path.basename(tif_path)}")
-        print(f"{'=' * 60}")
-        nods = process_without_downsampling(
-            input_tif      = tif_path,
-            dir_without_ds = dir_without_ds,
-            config_path    = args.config,
-        )
-        result.update(nods)
+    # PASS 2 (without downsampling) is disabled — enable when needed
 
     # ── Mosaic all combined TIFs ──────────────────────────────────────────────
     print(f"\n{'=' * 60}")
     print("MOSAIC — merging all combined TIFs into single files")
     print(f"{'=' * 60}")
 
-    with_ds_combined = [r['ds_nearest'] for r in all_results if 'ds_nearest' in r]
-    if with_ds_combined:
-        mosaic_tifs(with_ds_combined,
-                    os.path.join(dir_with_ds, "nearest", "mosaic_combined.tif"))
+    nearest_dir = os.path.join(dir_with_ds, "nearest")
 
-    without_ds_combined = [r['without_ds_combined'] for r in all_results if 'without_ds_combined' in r]
-    if without_ds_combined:
-        mosaic_tifs(without_ds_combined,
-                    os.path.join(dir_without_ds, "mosaic_combined.tif"))
+    rgbn_paths = [r['ds_nearest_rgbn'] for r in all_results if 'ds_nearest_rgbn' in r]
+    if rgbn_paths:
+        mosaic_tifs(rgbn_paths, os.path.join(nearest_dir, "mosaic_RGBN_0.5m.tif"))
+
+    combined_paths = [r['ds_nearest_combined'] for r in all_results if 'ds_nearest_combined' in r]
+    if combined_paths:
+        mosaic_tifs(combined_paths, os.path.join(nearest_dir, "mosaic_combined.tif"))
+
+    sieved_paths = [r['ds_nearest_sieved'] for r in all_results if 'ds_nearest_sieved' in r]
+    if sieved_paths:
+        mosaic_tifs(sieved_paths, os.path.join(nearest_dir, "mosaic_combined_sieved.tif"))
 
     # ── Final summary ─────────────────────────────────────────────────────────
     print(f"\n{'=' * 70}")
@@ -692,10 +763,10 @@ def main():
     print(f"{'=' * 70}")
     for r in all_results:
         print(f"\n  {r['file']}")
-        if 'ds_nearest' in r:
-            print(f"    with_ds    : {r['ds_nearest']}")
-        if 'without_ds_combined' in r:
-            print(f"    without_ds : {r['without_ds_combined']}")
+        if 'ds_nearest_combined' in r:
+            print(f"    combined : {r['ds_nearest_combined']}")
+        if 'ds_nearest_sieved' in r:
+            print(f"    sieved   : {r['ds_nearest_sieved']}")
     print(f"\nAll outputs saved under: {args.output_dir}")
 
 

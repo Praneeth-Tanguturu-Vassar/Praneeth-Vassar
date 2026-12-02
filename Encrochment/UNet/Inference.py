@@ -9,9 +9,11 @@ geotransform, an embedded colour table, and prints the area per class.
 import glob
 import os
 
+import cv2
 import numpy as np
 import rasterio
 import torch
+from osgeo import gdal
 from rasterio.merge import merge
 from rasterio.windows import Window
 
@@ -165,6 +167,72 @@ def mosaic_tifs(output_paths, mosaic_path):
     print(f"[mosaic] saved -> {mosaic_path}")
 
 
+def sieve_tif(src_path, dst_path, component_size=30, connectivity=4):
+    """Remove small connected components and replace with majority neighbour class."""
+    gdal.UseExceptions()
+    src_ds = gdal.Open(str(src_path), gdal.GA_ReadOnly)
+    if src_ds is None:
+        print(f"[sieve] cannot open {src_path}")
+        return False
+    src_band = src_ds.GetRasterBand(1)
+    original = src_band.ReadAsArray()
+    output = original.copy()
+    nodata = src_band.GetNoDataValue()
+    color_table = src_band.GetColorTable()
+
+    class_values = np.unique(original)
+    if nodata is not None:
+        class_values = class_values[class_values != int(nodata)]
+
+    kernel = np.ones((3, 3), dtype=np.uint8)
+    total_removed = 0
+
+    for class_value in class_values:
+        class_mask = (original == class_value).astype(np.uint8)
+        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(
+            class_mask, connectivity=connectivity)
+        for comp_id in range(1, num_labels):
+            if stats[comp_id, cv2.CC_STAT_AREA] >= component_size:
+                continue
+            x = stats[comp_id, cv2.CC_STAT_LEFT]
+            y = stats[comp_id, cv2.CC_STAT_TOP]
+            w = stats[comp_id, cv2.CC_STAT_WIDTH]
+            h = stats[comp_id, cv2.CC_STAT_HEIGHT]
+            x0, y0 = max(0, x - 1), max(0, y - 1)
+            x1 = min(original.shape[1], x + w + 1)
+            y1 = min(original.shape[0], y + h + 1)
+            comp_mask = labels[y0:y1, x0:x1] == comp_id
+            orig_crop = original[y0:y1, x0:x1]
+            dilated = cv2.dilate(comp_mask.astype(np.uint8), kernel).astype(bool)
+            boundary = dilated & (~comp_mask) & (orig_crop != class_value)
+            if nodata is not None:
+                boundary &= (orig_crop != int(nodata))
+            neighbors = orig_crop[boundary]
+            if neighbors.size == 0:
+                continue
+            vals, counts = np.unique(neighbors, return_counts=True)
+            output[y0:y1, x0:x1][comp_mask] = vals[np.argmax(counts)]
+            total_removed += 1
+
+    driver = gdal.GetDriverByName("GTiff")
+    dst_ds = driver.Create(str(dst_path), src_ds.RasterXSize, src_ds.RasterYSize, 1,
+                           src_band.DataType,
+                           options=["COMPRESS=LZW", "TILED=YES",
+                                    "BLOCKXSIZE=512", "BLOCKYSIZE=512"])
+    dst_ds.SetGeoTransform(src_ds.GetGeoTransform())
+    dst_ds.SetProjection(src_ds.GetProjection())
+    dst_band = dst_ds.GetRasterBand(1)
+    if nodata is not None:
+        dst_band.SetNoDataValue(nodata)
+    if color_table is not None:
+        dst_band.SetColorTable(color_table)
+    dst_band.WriteArray(output)
+    dst_band.FlushCache()
+    dst_ds = src_ds = None
+    print(f"[sieve] removed {total_removed} components (size<{component_size}) -> {dst_path}")
+    return True
+
+
 def _is_valid_tif(path):
     """Return True if the file exists and can be opened without error."""
     if not os.path.exists(path):
@@ -178,7 +246,8 @@ def _is_valid_tif(path):
 
 
 def predict_path(checkpoint_path, input_path, output_path, tile=512, overlap=128,
-                 tta=True, save_confidence=False, save_mosaic=True):
+                 tta=True, save_confidence=False, save_mosaic=True,
+                 sieve_size=30, sieve_connectivity=4):
     """input_path may be a single .tif or a folder of .tif files."""
     model, ckpt, device = load_model(checkpoint_path)
     if os.path.isdir(input_path):
@@ -201,6 +270,9 @@ def predict_path(checkpoint_path, input_path, output_path, tile=512, overlap=128
         if save_mosaic and outputs:
             mosaic_path = os.path.join(output_path, "mosaic_lulc.tif")
             mosaic_tifs(outputs, mosaic_path)
+            sieved_path = os.path.join(output_path, "mosaic_lulc_sieved.tif")
+            sieve_tif(mosaic_path, sieved_path,
+                      component_size=sieve_size, connectivity=sieve_connectivity)
         return outputs
     if os.path.isdir(output_path) or not output_path.lower().endswith((".tif", ".tiff")):
         os.makedirs(output_path, exist_ok=True)
