@@ -60,7 +60,7 @@ def predict_scene(model, ckpt, device, input_path, output_path,
         if src.count < NUM_INPUT_BANDS:
             raise ValueError(f"{input_path}: expected {NUM_INPUT_BANDS} bands, found {src.count}")
         H, W = src.height, src.width
-        probs = np.zeros((num_classes, H, W), dtype=np.float32)
+        probs = np.zeros((num_classes, H, W), dtype=np.float16)
         wsum = np.zeros((H, W), dtype=np.float32)
         nodata = np.zeros((H, W), dtype=bool)
 
@@ -88,7 +88,7 @@ def predict_scene(model, ckpt, device, input_path, output_path,
                     p = p + model(t.flip(-2)).softmax(1).flip(-2)
                     p = p / 3
                 p = p[0] * weight
-                probs[:, y:y + h, x:x + w] += p[:, :h, :w].cpu().numpy()
+                probs[:, y:y + h, x:x + w] += p[:, :h, :w].cpu().numpy().astype(np.float16)
                 wsum[y:y + h, x:x + w] += weight[:h, :w].cpu().numpy()
 
                 done += 1
