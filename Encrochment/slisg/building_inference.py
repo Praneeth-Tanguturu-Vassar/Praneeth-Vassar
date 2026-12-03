@@ -241,9 +241,10 @@ def ensure_triton_running():
 # ─────────────────────────────────────────────────────────────────────────────
 # Preprocessing — band reorder (always) + optional resample
 # ─────────────────────────────────────────────────────────────────────────────
-def preprocess_raster(input_path, output_path, downsample=True, resample_alg="average"):
+def preprocess_raster(input_path, output_path, downsample=True, resample_alg="average", band_order="BGRN"):
     """
-    Reorder bands BGRN → RGBN and optionally resample to exactly 0.5m.
+    Optionally reorder bands BGRN → RGBN (skipped when band_order='RGBN') and
+    optionally resample to exactly 0.5m.
 
     Two-step GDAL pipeline:
       Step 1 — gdal.Translate : reorder bands  BGRN → RGBN
@@ -271,16 +272,20 @@ def preprocess_raster(input_path, output_path, downsample=True, resample_alg="av
     src_h   = ds_in.RasterYSize
     ds_in   = None                         # close dataset
 
-    print(f"  Input  : {src_w} × {src_h} px  |  {src_res:.4f} m/px  |  band order BGRN")
+    print(f"  Input  : {src_w} × {src_h} px  |  {src_res:.4f} m/px  |  band order {band_order}")
 
-    # ── Step 1: Band reorder BGRN → RGBN using gdal.Translate ────────────────
-    # /vsimem/ is GDAL's virtual in-memory filesystem — no disk write needed
+    # ── Step 1: Band reorder (only if input is BGRN) ──────────────────────────
     mem_path = "/vsimem/temp_rgbn.tif"
+
+    if band_order == "BGRN":
+        band_list = [SRC_RED, SRC_GREEN, SRC_BLUE, SRC_NIR]  # 3,2,1,4 → RGBN
+    else:
+        band_list = [1, 2, 3, 4]                              # already RGBN, no reorder
 
     gdal.Translate(
         mem_path,
         input_path,
-        bandList        = [SRC_RED, SRC_GREEN, SRC_BLUE, SRC_NIR],  # 3,2,1,4
+        bandList        = band_list,
         format          = "GTiff",
     )
 
@@ -564,10 +569,11 @@ def sieve_combined(input_tif, output_tif,
 # ─────────────────────────────────────────────────────────────────────────────
 # Mode 1 — WITH downsampling (resample 0.15m → 0.5m, then infer)
 # ─────────────────────────────────────────────────────────────────────────────
-def process_with_downsampling(input_tif, dir_with_ds, config_path):
+def process_with_downsampling(input_tif, dir_with_ds, config_path, band_order="BGRN"):
     """
     For one TIF: preprocess to 0.5m, run building + vegetation inference,
     merge into combined TIF. Called for ALL files before without_downsampling.
+    band_order: 'BGRN' reorders to RGBN; 'RGBN' skips reorder (already correct).
     """
     base = os.path.splitext(os.path.basename(input_tif))[0]
     result = {'file': base}
@@ -594,8 +600,8 @@ def process_with_downsampling(input_tif, dir_with_ds, config_path):
         if os.path.exists(combined):
             print(f"\n  [retry] combined output is corrupted, re-running: {combined}")
 
-        print(f"\n  -- Preprocess  (resampleAlg='{gdal_alg}') --")
-        preprocess_raster(input_tif, pre, downsample=True, resample_alg=gdal_alg)
+        print(f"\n  -- Preprocess  (resampleAlg='{gdal_alg}', band_order={band_order}) --")
+        preprocess_raster(input_tif, pre, downsample=True, resample_alg=gdal_alg, band_order=band_order)
 
         print(f"\n  -- Inference (Buildings) --")
         run_inference(pre, tif, config_path, model_key='building')
@@ -619,10 +625,11 @@ def process_with_downsampling(input_tif, dir_with_ds, config_path):
 # ─────────────────────────────────────────────────────────────────────────────
 # Mode 2 — WITHOUT downsampling (band reorder only, keep 0.15m, then infer)
 # ─────────────────────────────────────────────────────────────────────────────
-def process_without_downsampling(input_tif, dir_without_ds, config_path):
+def process_without_downsampling(input_tif, dir_without_ds, config_path, band_order="BGRN"):
     """
     For one TIF: band reorder only (keep 0.15m), run building + vegetation
     inference, merge into combined TIF. Called for ALL files after with_downsampling.
+    band_order: 'BGRN' reorders to RGBN; 'RGBN' skips reorder (already correct).
     """
     base = os.path.splitext(os.path.basename(input_tif))[0]
 
@@ -641,8 +648,8 @@ def process_without_downsampling(input_tif, dir_without_ds, config_path):
     if os.path.exists(combined_nods):
         print(f"\n  [retry] combined output is corrupted, re-running: {combined_nods}")
 
-    print(f"\n  -- Preprocess --")
-    preprocess_raster(input_tif, pre_nods, downsample=False)
+    print(f"\n  -- Preprocess  (band_order={band_order}) --")
+    preprocess_raster(input_tif, pre_nods, downsample=False, band_order=band_order)
 
     print(f"\n  -- Inference (Buildings) --")
     run_inference(pre_nods, tif_nods, config_path, model_key='building')
@@ -677,6 +684,12 @@ def main():
         '--config',
         default=os.path.join(os.path.dirname(os.path.abspath(__file__)), 'config.yaml'),
         help='Path to config.yaml (default: same folder as this script)'
+    )
+    parser.add_argument(
+        '--band_order',
+        choices=['BGRN', 'RGBN'],
+        default='BGRN',
+        help='Input band order: BGRN (default, reorders to RGBN) or RGBN (already correct, no reorder)'
     )
     args = parser.parse_args()
 
@@ -733,6 +746,7 @@ def main():
             input_tif   = tif_path,
             dir_with_ds = dir_with_ds,
             config_path = args.config,
+            band_order  = args.band_order,
         )
         all_results.append(result)
 
