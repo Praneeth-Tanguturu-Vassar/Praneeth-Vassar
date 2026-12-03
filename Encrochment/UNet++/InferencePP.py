@@ -12,6 +12,7 @@ prediction code is the same as for the plain U-Net.
 
 import glob
 import os
+import tempfile
 
 import cv2
 import numpy as np
@@ -71,8 +72,15 @@ def predict_scene(model, ckpt, device, input_path, output_path,
         if src.count < NUM_INPUT_BANDS:
             raise ValueError(f"{input_path}: expected {NUM_INPUT_BANDS} bands, found {src.count}")
         H, W = src.height, src.width
-        probs = np.zeros((num_classes, H, W), dtype=np.float16)
-        wsum = np.zeros((H, W), dtype=np.float32)
+
+        # Use disk-backed memmap so large images don't exhaust RAM
+        _tmp_dir = tempfile.mkdtemp()
+        probs = np.memmap(os.path.join(_tmp_dir, "probs.dat"),
+                          dtype=np.float16, mode="w+", shape=(num_classes, H, W))
+        wsum  = np.memmap(os.path.join(_tmp_dir, "wsum.dat"),
+                          dtype=np.float32, mode="w+", shape=(H, W))
+        probs[:] = 0
+        wsum[:]  = 0
         nodata = np.zeros((H, W), dtype=bool)
 
         ys, xs = _window_starts(H, tile, stride), _window_starts(W, tile, stride)
@@ -135,6 +143,10 @@ def predict_scene(model, ckpt, device, input_path, output_path,
             with rasterio.open(conf_path, "w", **profile) as dst:
                 dst.write(conf, 1)
             print(f"  confidence map: {conf_path}")
+
+        # Free memmap temp files from disk
+        del probs, wsum
+        import shutil; shutil.rmtree(_tmp_dir, ignore_errors=True)
 
         # Area summary (uses pixel size from the geotransform; metres if CRS is projected)
         px_area = abs(src.transform.a * src.transform.e)
