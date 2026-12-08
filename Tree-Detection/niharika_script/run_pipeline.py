@@ -52,10 +52,10 @@ WEIGHTS = (
     "niharika-model/retrain_using_niharika_model_retrained/weights/best.pt"
 )
 
-# Input RGB / RGBN GeoTIFF  (only first 3 bands are used)
-RGB_TIF = (
+# Folder containing all input GeoTIFFs (all .tif files will be processed)
+RGB_DIR = (
     "/home/praneeth/data/deployment/Assam-POC/Tree_detection/"
-    "sivraj/RGB_NIR/AssamLR_15HD_RGBN_BBA_24Q1_R078C089.tif"
+    "sivraj/RGB_NIR"
 )
 
 # Output folder — created automatically
@@ -116,46 +116,25 @@ def _read_patch(src, row: int, col: int) -> np.ndarray:
     return np.transpose(out, (1, 2, 0))   # → (H, W, 3)
 
 
-def run_inference_on_tif(weights_path: str, tif_path: str,
-                          conf: float, conf_label: str) -> str:
+def _infer_one_tif(model, tif_path: str, conf: float, device, half) -> list:
     """
-    Run sliding-window YOLO inference on tif_path at the given confidence.
-    Saves  ALL_trees_<conf_label>.shp  inside OUTPUT_DIR.
-    Returns the path to the saved shapefile.
+    Run sliding-window inference on a single GeoTIFF.
+    Returns a list of (x0, y0, x1, y1, score) in the raster's CRS.
     """
-    out_path = os.path.join(OUTPUT_DIR, f"ALL_trees_{conf_label}.shp")
-    print(f"\n{'=' * 65}")
-    print(f"  conf={conf}  ({conf_label})")
-    print(f"  model  : {weights_path}")
-    print(f"  input  : {tif_path}")
-    print(f"  output : {out_path}")
-    print(f"{'=' * 65}")
-
-    device = DEVICE if DEVICE is not None else (
-        0 if torch.cuda.is_available() else "cpu"
-    )
-    half  = HALF and torch.cuda.is_available()
-    model = YOLO(weights_path)
-    t0    = time.time()
-
+    dets = []
     with rasterio.open(tif_path) as src:
-        print(f"  raster : {src.width} x {src.height} px  |  CRS: {src.crs}")
-
         step = max(int(TILE * (1 - OVERLAP)), 1)
         rows = _starts(src.height, TILE, step)
         cols = _starts(src.width,  TILE, step)
         jobs = [(r, c) for r in rows for c in cols]
-        print(f"  patches: {len(jobs)}")
-
-        dets = []   # (x0, y0, x1, y1, score) in map coordinates
+        print(f"  {os.path.basename(tif_path)}: "
+              f"{src.width}x{src.height} px | {len(jobs)} patches", flush=True)
 
         for b in range(0, len(jobs), BATCH):
             chunk   = jobs[b : b + BATCH]
             patches = [_read_patch(src, r, c) for r, c in chunk]
-
-            # Skip patches that are ≥95 % black (nodata)
-            valid = [k for k, p in enumerate(patches)
-                     if (p.sum(axis=2) == 0).mean() < 0.95]
+            valid   = [k for k, p in enumerate(patches)
+                       if (p.sum(axis=2) == 0).mean() < 0.95]
             if not valid:
                 continue
 
@@ -170,13 +149,13 @@ def run_inference_on_tif(weights_path: str, tif_path: str,
                 if res.boxes is None or len(res.boxes) == 0:
                     continue
                 row, col = chunk[k]
-                t = win_transform(Window(col, row, TILE, TILE), src.transform)
+                t    = win_transform(Window(col, row, TILE, TILE), src.transform)
                 xyxy = res.boxes.xyxy.cpu().numpy()
                 sc   = res.boxes.conf.cpu().numpy()
 
                 for (bx0, by0, bx1, by1), s in zip(xyxy, sc):
                     if EDGE_BUFFER:
-                        cx, cy = (bx0 + bx1) / 2, (by0 + by1) / 2
+                        cx, cy    = (bx0 + bx1) / 2, (by0 + by1) / 2
                         at_left   = col == 0
                         at_right  = col + TILE >= src.width
                         at_top    = row == 0
@@ -193,89 +172,126 @@ def run_inference_on_tif(weights_path: str, tif_path: str,
 
             done = min(b + BATCH, len(jobs))
             if done % (BATCH * 25) == 0 or done == len(jobs):
-                print(f"  {done}/{len(jobs)} patches  |  {len(dets)} raw detections",
-                      flush=True)
+                print(f"    {done}/{len(jobs)} patches | "
+                      f"{len(dets)} raw dets so far", flush=True)
 
-        print(f"  raw detections : {len(dets)}")
+    return dets
 
-        # Cross-patch NMS to remove duplicate detections
-        if dets:
-            arr  = np.array(dets, dtype=np.float64)
-            keep = nms(
-                torch.tensor(arr[:, :4], dtype=torch.float32),
-                torch.tensor(arr[:, 4],  dtype=torch.float32),
-                MERGE_IOU,
-            )
-            arr = arr[keep.numpy()]
-        else:
-            arr = np.zeros((0, 5))
 
-        geoms, scores = [], []
-        for x0, y0, x1, y1, s in arr:
-            if SHRINK:
-                bw = (x1 - x0) * (1 - SHRINK)
-                bh = (y1 - y0) * (1 - SHRINK)
-                cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
-                x0, y0 = cx - bw / 2, cy - bh / 2
-                x1, y1 = cx + bw / 2, cy + bh / 2
-            geoms.append(sbox(x0, y0, x1, y1))
-            scores.append(round(s, 4))
+def run_all_tifs(weights_path: str, tif_paths: list,
+                 conf: float, conf_label: str, ref_crs) -> str:
+    """
+    Infer on every tif in tif_paths, merge all detections, apply cross-tile
+    NMS, and save as ALL_trees_<conf_label>.shp.
+    """
+    out_path = os.path.join(OUTPUT_DIR, f"ALL_trees_{conf_label}.shp")
+    print(f"\n{'=' * 65}")
+    print(f"conf={conf}  ({conf_label})  —  {len(tif_paths)} tile(s)")
+    print(f"{'=' * 65}")
 
-        gdf = gpd.GeoDataFrame(
-            {
-                "class":      ["Tree"] * len(geoms),
-                "conf_score": scores,          # ← visible when clicking in QGIS
-            },
-            geometry=geoms,
-            crs=src.crs,
+    device = DEVICE if DEVICE is not None else (
+        0 if torch.cuda.is_available() else "cpu"
+    )
+    half  = HALF and torch.cuda.is_available()
+    model = YOLO(weights_path)
+    t0    = time.time()
+
+    all_dets = []
+    for tif in tif_paths:
+        dets = _infer_one_tif(model, tif, conf, device, half)
+        all_dets.extend(dets)
+        print(f"  → {len(dets)} detections from this tile "
+              f"| running total: {len(all_dets)}", flush=True)
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    print(f"\nTotal raw detections across all tiles: {len(all_dets)}")
+
+    # Cross-tile NMS — removes duplicates at tile seams
+    if all_dets:
+        arr  = np.array(all_dets, dtype=np.float64)
+        keep = nms(
+            torch.tensor(arr[:, :4], dtype=torch.float32),
+            torch.tensor(arr[:, 4],  dtype=torch.float32),
+            MERGE_IOU,
         )
+        arr = arr[keep.numpy()]
+    else:
+        arr = np.zeros((0, 5))
+
+    geoms, scores = [], []
+    for x0, y0, x1, y1, s in arr:
+        if SHRINK:
+            bw = (x1 - x0) * (1 - SHRINK)
+            bh = (y1 - y0) * (1 - SHRINK)
+            cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+            x0, y0, x1, y1 = cx - bw/2, cy - bh/2, cx + bw/2, cy + bh/2
+        geoms.append(sbox(x0, y0, x1, y1))
+        scores.append(round(s, 4))
+
+    gdf = gpd.GeoDataFrame(
+        {"class": ["Tree"] * len(geoms), "conf_score": scores},
+        geometry=geoms,
+        crs=ref_crs,
+    )
 
     if OUTPUT_CRS:
         gdf = gdf.to_crs(OUTPUT_CRS)
 
     os.makedirs(OUTPUT_DIR, exist_ok=True)
-
     if gdf.empty:
-        print(f"  No trees found at conf={conf}. Nothing written.")
+        print(f"  No trees found at conf={conf}.")
     else:
         gdf.to_file(out_path, driver="ESRI Shapefile")
-        print(f"  Trees saved : {len(gdf)}  →  {out_path}")
+        print(f"  Saved {len(gdf)} trees → {out_path}")
 
-    elapsed = time.time() - t0
-    print(f"  Time : {elapsed/60:.1f} min")
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-
+    print(f"  Time: {(time.time() - t0)/60:.1f} min")
     return out_path
 
 
 def main():
-    # Validate inputs
-    for label, path in [("WEIGHTS", WEIGHTS), ("RGB_TIF", RGB_TIF)]:
-        if not os.path.exists(path):
-            sys.exit(f"ERROR: {label} not found:\n  {path}")
+    if not os.path.exists(WEIGHTS):
+        sys.exit(f"ERROR: WEIGHTS not found:\n  {WEIGHTS}")
+    if not os.path.isdir(RGB_DIR):
+        sys.exit(f"ERROR: RGB_DIR not found:\n  {RGB_DIR}")
+
+    # Collect all .tif files in the folder (skip the output folder itself)
+    tif_paths = sorted(
+        os.path.join(RGB_DIR, f)
+        for f in os.listdir(RGB_DIR)
+        if f.lower().endswith((".tif", ".tiff"))
+        and os.path.isfile(os.path.join(RGB_DIR, f))
+    )
+    if not tif_paths:
+        sys.exit(f"ERROR: no .tif files found in {RGB_DIR}")
+
+    # Read CRS from the first tile (all tiles assumed to share the same CRS)
+    with rasterio.open(tif_paths[0]) as src:
+        ref_crs = src.crs
 
     print("=" * 65)
-    print("Tree Detection — Direct GeoTIFF Inference")
+    print("Tree Detection — Multi-Tile GeoTIFF Inference")
     print(f"  model      : {WEIGHTS}")
-    print(f"  input tif  : {RGB_TIF}")
+    print(f"  input dir  : {RGB_DIR}")
+    print(f"  tiles found: {len(tif_paths)}")
+    for p in tif_paths:
+        print(f"    {os.path.basename(p)}")
     print(f"  output dir : {OUTPUT_DIR}")
     print(f"  thresholds : {CONF_THRESHOLDS}")
     print("=" * 65)
 
-    results = []
+    outputs = []
     for conf in CONF_THRESHOLDS:
         conf_label = f"conf{int(conf * 100):02d}"   # 0.30 → "conf30"
-        out = run_inference_on_tif(WEIGHTS, RGB_TIF, conf, conf_label)
-        results.append((conf, conf_label, out))
+        out = run_all_tifs(WEIGHTS, tif_paths, conf, conf_label, ref_crs)
+        outputs.append((conf, out))
 
     print("\n" + "=" * 65)
     print("Done. Output files:")
-    for conf, conf_label, out in results:
+    for conf, out in outputs:
         print(f"  conf={conf}  →  {os.path.basename(out)}")
-    print(f"\nOpen in QGIS and use 'Identify Features' to click any")
-    print(f"bounding box — the  conf_score  attribute shows its confidence.")
+    print("\nIn QGIS: Identify Features → click any box → see conf_score")
     print("=" * 65)
 
 
