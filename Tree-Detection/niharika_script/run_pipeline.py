@@ -333,14 +333,8 @@ def _tile_one_raster(src_path: str, annotations: gpd.GeoDataFrame,
                     continue
 
                 # Tile bounding box in map coordinates
-                tile_box = sbox(
-                    min(t * (0, 0))[0], min(t * (0, 0))[1],
-                    max(t * (tile_w, tile_h))[0], max(t * (tile_w, tile_h))[1],
-                )
-                # Cleaner: use rasterio bounds
                 from rasterio.transform import array_bounds
-                rb = array_bounds(tile_h, tile_w, t)
-                tile_box = sbox(*rb)
+                tile_box = sbox(*array_bounds(tile_h, tile_w, t))
 
                 # Find annotations intersecting this tile
                 cands = ann[ann.geometry.intersects(tile_box)]
