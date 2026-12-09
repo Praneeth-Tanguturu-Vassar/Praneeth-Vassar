@@ -18,7 +18,7 @@ from ultralytics import YOLO
 
 # ---------------------------------------------------------------- SETTINGS: EDIT THESE
 DATA = "/media/vassarml/HDD/TREE_DETECTION/mixed_MCLPC/data.yaml"
-WEIGHTS = "/media/vassarml/HDD/TREE_DETCTION/yolo_runs_dec4/tree_coconut_palm-4/weights/best.pt"   # start from the last good model
+WEIGHTS = "/home/praneeth/data/deployment/Assam-POC/Tree_detection/niharika-model/retrain_using_niharika_model_retrained/weights/best.pt"   # start from the last good model
 PROJECT = "/media/vassarml/HDD/TREE_DETECTION/yolo_runs_dec_5"
 NAME = "tree_coconut_palm_goalpara_dec5"
 EPOCHS = 60

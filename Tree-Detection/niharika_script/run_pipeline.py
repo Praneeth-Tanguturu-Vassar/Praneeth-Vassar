@@ -61,7 +61,7 @@ RGB_DIR = (
 # Output folder — created automatically
 OUTPUT_DIR = (
     "/home/praneeth/data/deployment/Assam-POC/Tree_detection/"
-    "sivraj/RGB_NIR/tree-count-08122026"
+    "sivraj/RGB_NIR/tree-count-08122026_even"
 )
 
 # Three confidence thresholds — one output shapefile each
