@@ -46,7 +46,17 @@ warnings.filterwarnings("ignore")
 # SETTINGS — edit these
 # =============================================================================
 
-# Retrained model weights
+# True  = train first, then predict with the newly trained model
+# False = skip training, predict using WEIGHTS below
+RUN_TRAINING = True
+
+# Starting weights for training (used only when RUN_TRAINING = True)
+TRAIN_WEIGHTS = (
+    "/home/praneeth/data/deployment/Assam-POC/Tree_detection/"
+    "niharika-model/retrain_using_niharika_model_retrained/weights/best.pt"
+)
+
+# Weights used for prediction when RUN_TRAINING = False
 WEIGHTS = (
     "/home/praneeth/data/deployment/Assam-POC/Tree_detection/"
     "niharika-model/retrain_using_niharika_model_retrained/weights/best.pt"
@@ -84,6 +94,41 @@ HALF         = True     # FP16 (faster on GPU); auto-disabled on CPU
 DEVICE       = None     # None = auto (GPU 0 if available, else CPU)
 
 # =============================================================================
+
+
+def run_training() -> str:
+    """Train YOLO and return the path to the best weights."""
+    print("=" * 65)
+    print("Starting Training...")
+    print(f"  starting weights : {TRAIN_WEIGHTS}")
+    print("=" * 65)
+    model = YOLO(TRAIN_WEIGHTS)
+    result = model.train(
+        data="/media/vassarml/HDD/TREE_DETECTION/mixed_MCLPC/data.yaml",
+        epochs=60,
+        imgsz=640,
+        batch=8,
+        optimizer="SGD",
+        lr0=0.002,
+        patience=20,
+        project="/media/vassarml/HDD/TREE_DETECTION/yolo_runs_dec_5",
+        name="tree_coconut_palm_goalpara_dec5",
+        device=DEVICE,
+        degrees=90.0,
+        flipud=0.5,
+        fliplr=0.5,
+        mosaic=1.0,
+        scale=0.5,
+        hsv_h=0.02,
+        hsv_s=0.7,
+        hsv_v=0.5,
+        close_mosaic=10,
+        max_det=3000,
+        exist_ok=True,
+    )
+    best_pt = str(result.save_dir / "weights" / "best.pt")
+    print(f"\nTraining done. Best weights: {best_pt}")
+    return best_pt
 
 
 def _starts(n: int, tile: int, step: int) -> list:
@@ -251,6 +296,13 @@ def run_all_tifs(weights_path: str, tif_paths: list,
 
 
 def main():
+    global WEIGHTS
+
+    if RUN_TRAINING:
+        if not os.path.exists(TRAIN_WEIGHTS):
+            sys.exit(f"ERROR: TRAIN_WEIGHTS not found:\n  {TRAIN_WEIGHTS}")
+        WEIGHTS = run_training()
+
     if not os.path.exists(WEIGHTS):
         sys.exit(f"ERROR: WEIGHTS not found:\n  {WEIGHTS}")
     if not os.path.isdir(RGB_DIR):
