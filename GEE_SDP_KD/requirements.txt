@@ -1,0 +1,24 @@
+# =============================================================================
+# requirements.txt — Praneeth-Vassar KD Pipeline
+# =============================================================================
+# Install with:   pip install -r requirements.txt
+# Tested with:    Python 3.10, PyTorch 2.3+, CUDA 12.1
+# =============================================================================
+
+# Core
+torch>=2.0.0
+numpy>=1.24.0
+pyyaml>=6.0
+
+# Geospatial (needed only for prepare_sdp_data.py and kd_infer.py tile mode)
+rasterio>=1.3.0
+
+# Data preparation / SDP pipeline (needed only for TileDecoder)
+# (no additional packages required — TileDecoder uses only numpy)
+
+# Optional: for evaluation / health checks
+scikit-learn>=1.3.0
+
+# Optional: for FAISS similarity search on output embeddings
+# faiss-gpu     # GPU version (requires CUDA)
+# faiss-cpu     # CPU version

@@ -1,0 +1,203 @@
+# =============================================================================
+# kd_sdp.yaml — Knowledge Distillation Configuration
+# GEE-trained Teacher  →  SDP-adapted Student
+# =============================================================================
+# Edit the 'paths', 'sdp', and 'cache' sections before running.
+# All other values can be used as-is for a first run.
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# File / directory paths — EDIT THESE
+# -----------------------------------------------------------------------------
+paths:
+  # Path to the GEE-trained VGE-2 checkpoint (the teacher).
+  # Expected filename: best_weights_epoch_508.pt  or  base_weights.pt
+  # Place it in the 'weights/' folder.
+  teacher_checkpoint: "weights/base_weights.pt"
+
+  # Directory containing NPZ training shards prepared by prepare_sdp_data.py.
+  # Each .npz must have keys: x (N,T,17), dw (N,T), latlon (N,2), months (N,T)
+  sdp_data_dir: "data/sdp_shards"
+
+  # Where training outputs (checkpoints, logs) are saved.
+  run_dir: "runs/kd_sdp_run1"
+
+
+# -----------------------------------------------------------------------------
+# Shared API cache — ERA5 and SRTM from Open-Meteo + AWS Terrarium
+# Used by BOTH the GEE teacher pipeline AND the SDP student pipeline so
+# climate/terrain values come from the SAME source (reduces domain gap).
+# -----------------------------------------------------------------------------
+cache:
+  dir: "data/shared_cache"   # ERA5 → data/shared_cache/era5/
+                              # SRTM → data/shared_cache/srtm/
+
+
+# -----------------------------------------------------------------------------
+# SDP student data preparation — prepare_sdp_geotiff.py
+# -----------------------------------------------------------------------------
+sdp:
+  # Root of the S2 GeoTIFF tree.  EDIT THIS.
+  # Expected layout: {s2_root}/{year}/{month:02d}/{day:02d}/{granule}/B02.tif, ...SCL.tif
+  # On SDP: typically the krishidssData/satellite/SENTINEL2/MSI/L2/L2/ mount point.
+  s2_root: "/path/to/krishidssData/satellite/SENTINEL2/MSI/L2/L2"
+
+  # Root of the S1 GeoTIFF tree.  EDIT THIS.
+  # Expected layout: {s1_root}/{year}/{month:02d}/{day:02d}/{granule}/VV.tif, VH.tif
+  s1_root: "/path/to/krishidssData/satellite/SENTINEL1/GRD"
+
+  # Where the student NPZ shards are saved (input to kd_train.py student side).
+  # Must match paths.sdp_data_dir above.
+  out_dir: "data/sdp_shards"
+
+  # Sub-tile size (pixels). Each S2 granule is split into NxN pixel blocks.
+  # Each block → one NPZ shard with N = sub_tile_px^2 pixels.
+  # Smaller values → more shards, less memory per shard.
+  # 256 → 65536 px/shard (~50-160 MB). 128 → 16384 px/shard (~15-40 MB).
+  sub_tile_px: 256
+
+  # District / region name written into the NPZ metadata (optional).
+  district: "andhra_pradesh"
+
+
+# -----------------------------------------------------------------------------
+# Training hyperparameters
+# -----------------------------------------------------------------------------
+training:
+  seed:                42        # random seed (for reproducibility)
+  device:              "auto"    # auto | cuda | cpu | mps
+  epochs:              50        # total training epochs
+  batch_size:          128       # pixels per batch
+  num_workers:         0         # DataLoader workers (0 = main thread, safe default)
+  max_sequence_length: 36        # max timesteps (must be >= T in your NPZ shards)
+  warmup_frac:         0.05      # fraction of total steps for LR warmup
+
+
+# -----------------------------------------------------------------------------
+# Optimizer (AdamW)
+# -----------------------------------------------------------------------------
+optimizer:
+  lr:              0.0001       # peak learning rate
+  weight_decay:    0.05
+  betas:           [0.9, 0.95]
+  clip_grad_norm:  1.0          # max gradient norm
+
+
+# -----------------------------------------------------------------------------
+# Distillation loss
+# -----------------------------------------------------------------------------
+loss:
+  # "cosine"   — 1 - cosine_similarity (RECOMMENDED)
+  #              Direction-aware, scale-invariant.
+  #              Range [0, 2]. Perfect alignment = 0.
+  #
+  # "mse"      — mean squared error in embedding space
+  #              Sensitive to magnitude differences.
+  #              Can start at 0 if student = teacher weights + same input.
+  #
+  # "combined" — cosine_weight * cosine + mse_weight * mse
+  type:           "cosine"
+  cosine_weight:   1.0          # only used when type=combined
+  mse_weight:      0.0          # only used when type=combined
+
+
+# -----------------------------------------------------------------------------
+# Student initialization
+# -----------------------------------------------------------------------------
+student:
+  # "teacher" — copy teacher weights into student (warm start)
+  #   Pros: starts with good embeddings, faster convergence
+  #   Cons: initial loss near-zero (non-zero in practice due to SDP≠GEE preprocessing)
+  #
+  # "random"  — Xavier initialization (random start)
+  #   Pros: immediately non-zero loss, clearer learning signal
+  #   Cons: takes longer to converge to good embeddings
+  init: "teacher"
+
+
+# -----------------------------------------------------------------------------
+# Checkpoint saving
+# -----------------------------------------------------------------------------
+checkpointing:
+  save_every:  5     # save a periodic checkpoint every N epochs
+  keep_last:   3     # keep only the last N periodic checkpoints (saves disk space)
+
+
+# -----------------------------------------------------------------------------
+# Logging / print frequency
+# -----------------------------------------------------------------------------
+logging:
+  print_every:     20    # print batch-level metrics every N batches
+  eval_every:       5    # run encoder quality eval every N epochs (0 = disabled)
+  eval_max_pixels: 5000  # pixels sampled per eval (larger = slower but more reliable)
+
+
+# -----------------------------------------------------------------------------
+# GEE extraction (teacher-side data) — used by gee_extract.py
+# -----------------------------------------------------------------------------
+gee:
+  # GEE project — CHANGE THIS. Do NOT use ee-rajeshkatta (personal, will expire).
+  # Use your org project: sustained-pod-261418 or mh-classification-embeddings
+  project: "sustained-pod-261418"
+
+  # Where GEE shards are saved (same format as sdp_data_dir above)
+  out_dir: "data/gee_shards"
+
+  # Crop years to extract (first calendar year of each crop year)
+  crop_years: [2023]
+
+  # Time window: June 2023 -> May 2024 (12 months, 36 dekad timesteps)
+  start_month: 6
+  n_months: 12
+
+  # Cloud masking (Cloud Score+, cs_cdf >= threshold means clear pixel)
+  cs_threshold: 0.6
+
+  # Compositing: "dekad" (RECOMMENDED — matches SDP student side)
+  #              "tile_scenes" — chip-level scene ranking (more GEE compute)
+  # Using "dekad" on both GEE and SDP sides minimises artificial domain gap.
+  compositing: "dekad"
+
+  # Tile sampling
+  n_tiles: 100            # number of random tiles to extract
+  points_per_tile: 64     # pixels sampled per tile
+  tile_deg: 0.06          # tile size in degrees (~6.7 km)
+
+  # WorldCereal crop labels — keep false for KD (training is label-free)
+  # Set true only if you want richer evaluation metrics (crop accuracy)
+  with_worldcereal: false
+
+  # Parallelism
+  workers: 4
+  seed: 42
+
+  # Advanced (usually leave as-is)
+  passes_per_month: 3
+  s1_window_days: 5
+  dw_window_days: 5
+  s1_fallback_dates: true
+  dedupe_same_day: true
+  scale: 10.0
+  tile_scale: 4
+  era5_bilinear: true
+  srtm_bilinear: true
+  same_points_across_years: true
+
+
+# -----------------------------------------------------------------------------
+# Region / AOI — used by gee_extract.py
+# -----------------------------------------------------------------------------
+region:
+  # --- Option 1: Bounding box (degrees) — simplest ---
+  # Andhra Pradesh approximate bounds
+  bbox: [77.0, 12.5, 84.5, 20.0]
+
+  # --- Option 2: Shapefile with district polygons ---
+  # Comment out bbox and uncomment these when you have a shapefile.
+  # vector: "data/ap_districts.shp"
+  # district_column: "district"        # column in the shapefile with district names
+  # tiles_per_district: 12             # random tiles per district
+  # min_tile_overlap: 0.6              # fraction of tile that must lie inside district
+  # districts:                         # optional: restrict to specific districts
+  #   - "Krishna"
+  #   - "Guntur"
