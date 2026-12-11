@@ -42,9 +42,9 @@ import Embeddings_Generation as emb_gen  # noqa: E402
 
 S3_ENDPOINT   = "https://s3.object.webwerksvmx.com"
 S3_BUCKET     = "vaassarlabs"
-S3_PREFIX     = "Embeddings_testing/Embeddings_12102026/Embeddings_IN/Embeddings_MP/District"
-S3_ACCESS_KEY = os.environ.get("S3_ACCESS_KEY", "")
-S3_SECRET_KEY = os.environ.get("S3_SECRET_KEY", "")
+S3_PREFIX     = "Embeddings_testing/Embeddings_12102026/Embeddings_IN/Embeddings_MH/District"
+S3_ACCESS_KEY = os.environ.get("S3_ACCESS_KEY", "K-B1UOFELh9FPLDWWNxvv911xvZDwHEI")
+S3_SECRET_KEY = os.environ.get("S3_SECRET_KEY", "fEYnYAMZywE7TQq6ePr6XEWimuf9l5Hj")
 
 PARALLEL_JOBS = 2
 
@@ -53,7 +53,7 @@ PARALLEL_JOBS = 2
 MLFLOW_TRACKING_URI  = "https://artifacts.vassarlabs.com/api/v4/projects/60/ml/mlflow"
 MLFLOW_MODEL_NAME    = "Embeddings"
 MLFLOW_MODEL_VERSION = "1.0.1"
-WEIGHTS_DOWNLOAD_DIR = "/home/jovyan/data/deployment/Embeddings_12102026/Weights/"
+WEIGHTS_DOWNLOAD_DIR = "/home/praneeth/data/deployment/Embeddings_12102026/Weights/"
 
 
 # Shared Settings Applied to every job
@@ -65,7 +65,7 @@ BASE_CONFIG = dict(
 
     # Path of Pre-Trained model & GEE Project ID
     WEIGHTS     = "/home/jovyan/data/deployment/Embeddings_12102026/Weights/best.pt",
-    GEE_PROJECT = "mh-classification-embeddings",
+    GEE_PROJECT = "mh-classification-embeddingsv1",
 
     # local output directory and it gets deleted locally at the last
     OUTPUT_DIR  = "Embeddings_testing/Embeddings_12102026/District/",
@@ -88,18 +88,18 @@ BASE_CONFIG = dict(
 
 DISTRICT_JOBS = [
     dict(
-        district        = "Jalna",
-        shp_path        = "/home/jovyan/data/deployment/MH_District_shape_files/Jalna.shp",
+        district        = "Ch.Sambhajinagar",
+        shp_path        = "/home/praneeth/data/deployment/IN/MH/MH_District_wise_shp/Ch_Sambhajinagar.shp",
         district_column = "dtname",
-        start_month     = "2026-05",
-        n_months        = 7,
+        start_month     = "2026-06",
+        n_months        = 5,
     ),
     
     dict(
-        district        = "Parbhani",
-        shp_path        = "/home/jovyan/data/deployment/MH_District_shape_files/Parbhani.shp",
+        district        = "Ch.Sambhajinagar",
+        shp_path        = "/home/praneeth/data/deployment/IN/MH/MH_District_wise_shp/Ch_Sambhajinagar.shp",
         district_column = "dtname",
-        start_month     = "2026-05",
+        start_month     = "2026-06",
         n_months        = 7,
     )
     # Add more entries here as needed
