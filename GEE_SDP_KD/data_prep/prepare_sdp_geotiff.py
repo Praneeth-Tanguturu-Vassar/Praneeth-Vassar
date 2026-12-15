@@ -74,6 +74,7 @@ except ImportError:
 try:
     import rasterio
     from rasterio.crs import CRS as _CRS
+    from rasterio.enums import Resampling as _Resampling
     from rasterio.transform import Affine
     from rasterio.transform import from_bounds as _tf_from_bounds
     from rasterio.warp import transform_bounds as _transform_bounds
@@ -84,7 +85,7 @@ except ImportError:
 # Local data-prep modules
 from data_prep.apis.era5 import Era5Land
 from data_prep.apis.srtm import Terrain
-from data_prep.sdp.file_io import close_all
+from data_prep.sdp.file_io import close_all, read_to_grid as _read_wc
 from data_prep.sdp.s2_reader import scan_s2_dir, s2_dekad_composite, S2_BANDS
 from data_prep.sdp.s1_reader import scan_s1_dir, s1_dekad_composite
 
@@ -152,6 +153,18 @@ out_dir  = Path(args.out_dir or sdp_cfg.get("out_dir", "data/sdp_shards"))
 district = sdp_cfg.get("district", "unknown")
 sub_tile_px = int(sdp_cfg.get("sub_tile_px", 256))
 
+# WorldCover path — optional. If set and exists, enables class-based stratified
+# pixel sampling matching Rajesh's GEE proportions. Falls back to NDVI quartiles
+# if not set or the file is missing.
+_wc_raw = sdp_cfg.get("worldcover_path")
+if _wc_raw:
+    worldcover_path = Path(_wc_raw)
+    if not worldcover_path.exists():
+        print(f"  [WARNING] worldcover_path={worldcover_path} not found — will use NDVI quartile fallback")
+        worldcover_path = None
+else:
+    worldcover_path = None
+
 if not s2_root:
     raise ValueError("sdp.s2_root is required. Set it in configs/kd_sdp.yaml or pass --s2-root.")
 if not s1_root:
@@ -167,11 +180,12 @@ n_months    = gee_cfg.get("n_months", 12)
 cache_cfg   = c.get("cache", {})
 cache_dir   = Path(cache_cfg.get("dir", "data/shared_cache"))
 
-print(f"  S2 root     : {s2_root}")
-print(f"  S1 root     : {s1_root or '(not set)'}")
-print(f"  Output dir  : {out_dir}")
-print(f"  District    : {district}")
-print(f"  Sub-tile px : {sub_tile_px}")
+print(f"  S2 root       : {s2_root}")
+print(f"  S1 root       : {s1_root or '(not set)'}")
+print(f"  Output dir    : {out_dir}")
+print(f"  District      : {district}")
+print(f"  Sub-tile px   : {sub_tile_px}")
+print(f"  WorldCover    : {worldcover_path or '(not set — NDVI quartile fallback)'}")
 print(f"  Crop years  : {crop_years}")
 print(f"  Start month : {start_month:02d}")
 print(f"  N months    : {n_months}")
@@ -269,7 +283,41 @@ for date_str, prods in s2_idx.items():
 
 print(f"  Unique MGRS tiles : {len(granule_refs)}  ({sorted(granule_refs.keys())})")
 
+# ---------------------------------------------------------------------------
+# MGRS-level NaN pre-check (coarse resolution — fast, ~1 s per tile)
+# Read the reference band at 1/20 resolution to get coverage estimate.
+# If > 95% of the coarse pixels are nodata, the granule is entirely outside
+# the S2 swath — skip ALL its sub-tiles before even creating them.
+# ---------------------------------------------------------------------------
+MGRS_NAN_LIMIT = 0.95   # skip whole MGRS tile if coarse S2 coverage < 5%
+valid_mgrs: set = set()
+print(f"  Running MGRS-level coverage pre-check (limit={MGRS_NAN_LIMIT:.0%}) ...")
+for mgrs_key, ref_path in sorted(granule_refs.items()):
+    try:
+        with rasterio.open(ref_path) as ds:
+            # Coarse read: 1/20 of native resolution (~550×550 px for S2)
+            scale = 20
+            crs_H = max(1, ds.height // scale)
+            crs_W = max(1, ds.width  // scale)
+            coarse = ds.read(1, out_shape=(crs_H, crs_W))
+            nodata_val = ds.nodata if ds.nodata is not None else 0
+            nan_frac = float((coarse == nodata_val).mean())
+            if nan_frac > MGRS_NAN_LIMIT:
+                print(f"    [SKIP MGRS] {mgrs_key}: {nan_frac*100:.0f}% nodata at coarse res → all sub-tiles skipped")
+            else:
+                valid_mgrs.add(mgrs_key)
+                print(f"    [OK MGRS]   {mgrs_key}: {(1-nan_frac)*100:.0f}% valid coverage")
+    except Exception as e:
+        print(f"    [WARN MGRS] {mgrs_key}: coverage check failed ({e}) — including anyway")
+        valid_mgrs.add(mgrs_key)
+
+print(f"  Valid MGRS tiles  : {len(valid_mgrs)} / {len(granule_refs)}")
+
 for granule_key, ref_path in sorted(granule_refs.items()):
+    # Skip entirely if MGRS-level coverage check failed
+    if granule_key not in valid_mgrs:
+        continue
+
     try:
         with rasterio.open(ref_path) as ds:
             full_tf = ds.transform
@@ -303,6 +351,24 @@ for granule_key, ref_path in sorted(granule_refs.items()):
 # --reprocess targets 80 shards (refresh existing set); normal run targets 120 (build fresh set)
 MAX_SHARDS       = 80 if args.reprocess else 120
 PIXELS_PER_SHARD = 1024  # pixels randomly sampled per shard (hardcoded)
+
+# WorldCover class codes → target pixel count per shard.
+# Proportions from Rajesh's gee/extract.py:
+#   {40:32, 10:6, 20:4, 30:6, 50:4, 60:2, 80:4, 90:2}  (60 pixels total out of 64)
+# Scaled to PIXELS_PER_SHARD=1024:  each_class / 60 × 1024
+# Sum = 1022 → 2 deficit pixels are topped up from remaining valid pixels.
+_WC_TARGETS: dict = {
+    40: 546,  # Cropland       32/60 × 1024
+    10: 102,  # Tree cover      6/60 × 1024
+    30: 102,  # Grassland       6/60 × 1024
+    20:  68,  # Shrubland       4/60 × 1024
+    50:  68,  # Built-up        4/60 × 1024
+    80:  68,  # Permanent water 4/60 × 1024
+    60:  34,  # Bare / sparse   2/60 × 1024
+    90:  34,  # Wetland         2/60 × 1024
+}
+_WC_NAMES: dict = {10: "tree", 20: "shrub", 30: "grass", 40: "crop",
+                   50: "built", 60: "bare",  80: "water", 90: "wetland"}
 
 n_tiles = len(TilePlan)
 print(f"  Sub-tile size       : {sub_tile_px} × {sub_tile_px} px")
@@ -462,7 +528,7 @@ def _process_one_tile(tile_num: int, tile: dict) -> str:
     blk_tf  = tile["transform"]
     src_crs = tile["crs"]
     N       = H * W
-    verbose = (tile_num < 5 or tile_num % 10 == 0)
+    verbose = True   # print every tile (skips are fast; processing tiles show detailed stats)
 
     # Build WGS84 affine — ERA5/SRTM expect lat/lon degrees; blk_tf may be UTM metres.
     _wgs84 = _CRS.from_epsg(4326)
@@ -560,33 +626,122 @@ def _process_one_tile(tile_num: int, tile: dict) -> str:
         x[:, :, 16] = np.clip((b8 - b4) / denom, -1.0, 1.0)
     x[:, :, 16][np.isnan(b8) | np.isnan(b4)] = np.nan
 
-    s2_missing = np.isnan(x[:, :, 2:12]).all(-1).all(-1)   # (N,) bool — pixels with ALL S2 NaN
-    n_empty_px = int(s2_missing.sum())
-    latlon     = np.stack([lat, lon], axis=1)   # (N, 2)
+    latlon = np.stack([lat, lon], axis=1)   # (N, 2)
 
-    # --- Skip tiles where S2 is too sparse (outside swath or heavily cloud-covered) ---
-    S2_NAN_THRESHOLD = 0.60   # skip if >60% of pixels have all-NaN S2 across all timesteps
-    if n_empty_px / N > S2_NAN_THRESHOLD:
-        _safe_print(f"  [{tile_num+1}] [EMPTY] {tile_id}: S2={100*n_empty_px/N:.0f}% NaN > {S2_NAN_THRESHOLD:.0%} → skipping")
+    # --- Remove NaN pixels: keep only pixels that have S2 data in at least one timestep ---
+    # Instead of skipping the whole tile when S2 is sparse, we filter out the NaN
+    # pixels and write only the valid ones. A tile with 70% NaN still contributes
+    # ~1,200 valid pixels rather than being discarded entirely.
+    s2_valid  = ~np.isnan(x[:, :, 2:12]).all(-1).all(-1)   # (N,) True where pixel has any S2
+    n_valid   = int(s2_valid.sum())
+    n_removed = N - n_valid
+
+    # Skip only if >95% of pixels are NaN in S2 (barely any usable signal)
+    S2_MAX_NAN_PCT = 0.95
+    if n_valid / N < (1.0 - S2_MAX_NAN_PCT):
+        _safe_print(f"  [{tile_num+1}] [EMPTY] {tile_id}: "
+                    f"S2 {100*(1 - n_valid/N):.0f}% NaN > {S2_MAX_NAN_PCT:.0%} → skipping")
         return "empty"
 
-    # --- Random pixel sampling (matches Rajesh's sparse-pixel-per-tile approach) ---
-    if N > PIXELS_PER_SHARD:
-        _rng = np.random.default_rng(seed=tile_num)   # reproducible per tile
-        idx    = _rng.choice(N, size=PIXELS_PER_SHARD, replace=False)
-        x      = x[idx]
-        dw     = dw[idx]
-        latlon = latlon[idx]
-        months = months[idx]
+    # Filter to valid pixels first
+    x      = x[s2_valid]
+    dw     = dw[s2_valid]
+    latlon = latlon[s2_valid]
+    months = months[s2_valid]
+
+    # --- Stratified pixel sampling ---
+    # Priority 1: WorldCover class-based sampling (Rajesh's proportions).
+    # Priority 2: NDVI quartile fallback (when WorldCover not available).
+    wc_sampled_classes = None   # (n_sampled,) int32 WorldCover codes, or None if fallback used
+    if n_valid > PIXELS_PER_SHARD:
+        _rng = np.random.default_rng(seed=tile_num)
+        _used_wc = False
+
+        if worldcover_path is not None:
+            # Read WorldCover class (nearest-neighbour) for this sub-tile extent.
+            # _read_wc uses the thread-local DS cache, so reads run fully in parallel.
+            wc_grid = _read_wc(str(worldcover_path), wgs84_tf, (H, W),
+                               _Resampling.nearest, src_nodata=0)
+            if wc_grid is not None:
+                # wc_flat: (N,) WorldCover code per original pixel (before NaN filtering)
+                wc_flat  = np.round(wc_grid.ravel()).astype(np.int32)
+                # Apply same s2_valid mask used to filter x, dw, latlon, months
+                wc_valid = wc_flat[s2_valid]   # (n_valid,)
+
+                selected = []
+                for cls_code, n_target in _WC_TARGETS.items():
+                    cls_idx = np.where(wc_valid == cls_code)[0]
+                    if len(cls_idx) == 0:
+                        continue
+                    n_pick = min(n_target, len(cls_idx))
+                    selected.append(_rng.choice(cls_idx, size=n_pick, replace=False))
+
+                if selected:
+                    idx = np.concatenate(selected)
+                    # Top up to PIXELS_PER_SHARD from unsampled valid pixels
+                    n_deficit = PIXELS_PER_SHARD - len(idx)
+                    if n_deficit > 0:
+                        mask_used = np.zeros(n_valid, dtype=bool)
+                        mask_used[idx] = True
+                        remaining = np.where(~mask_used)[0]
+                        if len(remaining) > 0:
+                            n_extra = min(n_deficit, len(remaining))
+                            extra = _rng.choice(remaining, size=n_extra, replace=False)
+                            idx = np.concatenate([idx, extra])
+                    _rng.shuffle(idx)
+                    wc_sampled_classes = wc_valid[idx]
+                    x      = x[idx]
+                    dw     = dw[idx]
+                    latlon = latlon[idx]
+                    months = months[idx]
+                    _used_wc = True
+                # else: WorldCover had no matching pixels → fall through to NDVI
+
+        if not _used_wc:
+            # NDVI quartile fallback — 4 quartiles × 256 px each
+            mean_ndvi = np.nanmean(x[:, :, 16], axis=1)
+            mean_ndvi = np.where(np.isfinite(mean_ndvi), mean_ndvi, 0.0)
+            n_bins    = 4
+            per_bin   = PIXELS_PER_SHARD // n_bins
+            edges     = np.percentile(mean_ndvi, [0, 25, 50, 75, 100])
+            selected  = []
+            for b in range(n_bins):
+                lo     = edges[b]
+                hi     = edges[b + 1]
+                in_bin = (mean_ndvi >= lo) & (mean_ndvi <= hi if b == n_bins - 1 else mean_ndvi < hi)
+                bin_idx = np.where(in_bin)[0]
+                if len(bin_idx) == 0:
+                    continue
+                n_pick = min(per_bin, len(bin_idx))
+                selected.append(_rng.choice(bin_idx, size=n_pick, replace=False))
+            idx    = np.concatenate(selected) if selected else _rng.choice(n_valid, PIXELS_PER_SHARD, replace=False)
+            x      = x[idx]
+            dw     = dw[idx]
+            latlon = latlon[idx]
+            months = months[idx]
 
     elapsed = time.time() - t0
     if verbose:
-        nan_s2  = 100.0 * np.isnan(x[:, :, 2:12]).all(-1).mean()
-        nan_s1  = 100.0 * np.isnan(x[:, :, 0]).mean()   # VV as proxy for S1
+        nan_s1  = 100.0 * np.isnan(x[:, :, 0]).mean()
         era5_ok = int(np.isfinite(x[:, :, 12]).sum())
-        _safe_print(f"    Done in {elapsed:.1f}s  "
-                    f"nan_S2={nan_s2:.1f}%  nan_S1(VV)={nan_s1:.1f}%  era5_ok={era5_ok}  "
-                    f"empty_px={n_empty_px}/{N}  sampled={len(x)}/{N}")
+        if wc_sampled_classes is not None:
+            # WorldCover-based sampling — show per-class counts
+            wc_counts = {_WC_NAMES.get(c, str(c)): int((wc_sampled_classes == c).sum())
+                         for c in _WC_TARGETS}
+            wc_str = " ".join(f"{k}={v}" for k, v in wc_counts.items() if v > 0)
+            _safe_print(f"    Done in {elapsed:.1f}s  "
+                        f"valid={n_valid}/{N}  removed={n_removed}  nan_S1={nan_s1:.0f}%  "
+                        f"era5_ok={era5_ok}  sampled={len(x)}  wc({wc_str})")
+        else:
+            # NDVI quartile fallback — show quartile counts
+            ndvi_sampled = np.nanmean(x[:, :, 16], axis=1)
+            ndvi_bins = [int((ndvi_sampled < 0).sum()),
+                         int(((ndvi_sampled >= 0) & (ndvi_sampled < 0.2)).sum()),
+                         int(((ndvi_sampled >= 0.2) & (ndvi_sampled < 0.5)).sum()),
+                         int((ndvi_sampled >= 0.5).sum())]
+            _safe_print(f"    Done in {elapsed:.1f}s  "
+                        f"valid={n_valid}/{N}  removed={n_removed}  nan_S1={nan_s1:.0f}%  "
+                        f"era5_ok={era5_ok}  sampled={len(x)}  ndvi_bins(w/b/s/d)={ndvi_bins}")
 
     if args.dry_run:
         return "dry"
@@ -677,7 +832,7 @@ print(f"  Mode            : {'REPROCESS (target 80)' if args.reprocess else 'NOR
 print(f"  Tiles attempted : {n_ok + n_skip + n_empty}")
 print(f"  Saved (new)     : {n_ok}")
 print(f"  Skipped (valid) : {n_skip}  ← existing NPZ passed corruption check")
-print(f"  Skipped (empty) : {n_empty}  ← S2 >60% NaN (outside swath / all clouds)")
+print(f"  Skipped (empty) : {n_empty}  ← S2 >95% NaN (outside swath / all clouds)")
 print(f"  Good shards     : {n_ok + n_skip} / {MAX_SHARDS}")
 print(f"  Elapsed         : {elapsed_total:.1f}s")
 print("SECTION 8: ✓ Tile processing done\n")
