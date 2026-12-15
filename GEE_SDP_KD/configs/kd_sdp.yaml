@@ -15,12 +15,12 @@ paths:
   # Place it in the 'weights/' folder.
   teacher_checkpoint: "weights/base_weights.pt"
 
-  # Directory containing NPZ training shards prepared by prepare_sdp_data.py.
+  # Directory containing NPZ training shards prepared by prepare_sdp_geotiff.py.
   # Each .npz must have keys: x (N,T,17), dw (N,T), latlon (N,2), months (N,T)
-  sdp_data_dir: "data/sdp_shards"
+  sdp_data_dir: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/output/sdp_shards"
 
   # Where training outputs (checkpoints, logs) are saved.
-  run_dir: "runs/kd_sdp_run1"
+  run_dir: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/output/runs/kd_nandyal_a4000"
 
 
 # -----------------------------------------------------------------------------
@@ -29,35 +29,39 @@ paths:
 # climate/terrain values come from the SAME source (reduces domain gap).
 # -----------------------------------------------------------------------------
 cache:
-  dir: "data/shared_cache"   # ERA5 → data/shared_cache/era5/
-                              # SRTM → data/shared_cache/srtm/
+  dir: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/output/shared_cache"
+  # ERA5 → .../output/shared_cache/era5/
+  # SRTM → .../output/shared_cache/srtm/
 
 
 # -----------------------------------------------------------------------------
 # SDP student data preparation — prepare_sdp_geotiff.py
 # -----------------------------------------------------------------------------
 sdp:
-  # Root of the S2 GeoTIFF tree.  EDIT THIS.
+  # Root of the S2 GeoTIFF tree.
   # Expected layout: {s2_root}/{year}/{month:02d}/{day:02d}/{granule}/B02.tif, ...SCL.tif
-  # On SDP: typically the krishidssData/satellite/SENTINEL2/MSI/L2/L2/ mount point.
-  s2_root: "/path/to/krishidssData/satellite/SENTINEL2/MSI/L2/L2"
+  s2_root: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/Sentinel2"
 
-  # Root of the S1 GeoTIFF tree.  EDIT THIS.
-  # Expected layout: {s1_root}/{year}/{month:02d}/{day:02d}/{granule}/VV.tif, VH.tif
-  s1_root: "/path/to/krishidssData/satellite/SENTINEL1/GRD"
+  # Root of the S1 GeoTIFF tree.
+  # Supports TWO layouts (auto-detected):
+  #   Standard : {s1_root}/{year}/{month}/{day}/{granule}/VV.tif, VH.tif
+  #   SDP      : {s1_root}/C-SAR/L1/VV/{year}/{month}/{day}/{granule}/*.tif
+  #              {s1_root}/C-SAR/L1/VH/{year}/{month}/{day}/{granule}/*.tif
+  s1_root: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/SENTINEL1"
 
   # Where the student NPZ shards are saved (input to kd_train.py student side).
   # Must match paths.sdp_data_dir above.
-  out_dir: "data/sdp_shards"
+  out_dir: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/output/sdp_shards"
 
   # Sub-tile size (pixels). Each S2 granule is split into NxN pixel blocks.
   # Each block → one NPZ shard with N = sub_tile_px^2 pixels.
   # Smaller values → more shards, less memory per shard.
-  # 256 → 65536 px/shard (~50-160 MB). 128 → 16384 px/shard (~15-40 MB).
-  sub_tile_px: 256
+  # 256  → 65536 px/shard (~50-160 MB).  128 → 16384 px/shard (~15-40 MB).
+  # 1024 → 1M px/shard (~800 MB).        Use 1024+ to keep total shard count manageable.
+  sub_tile_px: 1024
 
   # District / region name written into the NPZ metadata (optional).
-  district: "andhra_pradesh"
+  district: "nandyal"
 
 
 # -----------------------------------------------------------------------------
@@ -65,11 +69,11 @@ sdp:
 # -----------------------------------------------------------------------------
 training:
   seed:                42        # random seed (for reproducibility)
-  device:              "auto"    # auto | cuda | cpu | mps
-  epochs:              50        # total training epochs
-  batch_size:          128       # pixels per batch
-  num_workers:         0         # DataLoader workers (0 = main thread, safe default)
-  max_sequence_length: 36        # max timesteps (must be >= T in your NPZ shards)
+  device:              "cuda"    # RTX A4000 (16 GB) — force CUDA
+  epochs:              100       # 2× Rajesh (more data, more epochs)
+  batch_size:          512       # RTX A4000 16 GB: 4× Rajesh batch → higher GPU util
+  num_workers:         4         # parallel data-loading workers (agri-cluster has many cores)
+  max_sequence_length: 72        # max timesteps — matches teacher checkpoint (24 months × 3 dekads)
   warmup_frac:         0.05      # fraction of total steps for LR warmup
 
 
@@ -77,14 +81,14 @@ training:
 # Optimizer (AdamW)
 # -----------------------------------------------------------------------------
 optimizer:
-  lr:              0.0001       # peak learning rate
+  lr:              0.0001       # Rajesh's exact value — kept as-is
   weight_decay:    0.05
   betas:           [0.9, 0.95]
   clip_grad_norm:  1.0          # max gradient norm
 
 
 # -----------------------------------------------------------------------------
-# Distillation loss
+# Distillation loss (KD component — one of the 4 losses)
 # -----------------------------------------------------------------------------
 loss:
   # "cosine"   — 1 - cosine_similarity (RECOMMENDED)
@@ -99,6 +103,43 @@ loss:
   type:           "cosine"
   cosine_weight:   1.0          # only used when type=combined
   mse_weight:      0.0          # only used when type=combined
+
+
+# -----------------------------------------------------------------------------
+# 4-loss weights — combined loss = mae*l_mae + bt*l_bt + curve*l_curve + kd_w*l_kd
+# kd_w decays from kd_start to kd_end over training (cosine schedule).
+# This matches Rajesh's train_ssl.py loss combination exactly.
+# -----------------------------------------------------------------------------
+loss_weights:
+  mae:       1.0    # MAE reconstruction loss weight
+  bt:        0.5    # Barlow Twins loss weight
+  curve:     0.2    # Curve (phenology) loss weight
+  kd_start:  1.0    # KD loss weight at epoch 0
+  kd_end:    0.1    # KD loss weight at final epoch (cosine decay)
+
+
+# -----------------------------------------------------------------------------
+# SSL window config — controls two-view masking for MAE and Barlow Twins
+# -----------------------------------------------------------------------------
+ssl_window:
+  mask_ratio:        0.75   # fraction of observed tokens hidden per view
+  strategy_probs:    [0.2, 0.2, 0.2, 0.2, 0.2]  # random / channel_groups / contiguous / timesteps / optical_blackout
+  view_keep_optical: [0.4, 1.0]   # each view keeps this fraction of optical timesteps
+  view_keep_radar:   [0.5, 1.0]   # each view keeps this fraction of radar timesteps
+
+
+# -----------------------------------------------------------------------------
+# Gaussian noise trigger
+# After check_epoch epochs, if eff_rank has not improved by at least
+# eff_rank_min_delta since the previous eval, apply scale-proportional
+# Gaussian noise to all student encoder weights (once only).
+# -----------------------------------------------------------------------------
+noise_trigger:
+  check_epoch:        10     # apply noise if no improvement in first 10 epochs
+                             # eval runs at epochs 5, 10, 15 ... (eval_every=5)
+                             # if eff_rank gain from ep5→ep10 < min_delta → inject noise
+  eff_rank_min_delta: 0.5    # min eff_rank gain required to skip noise injection
+  noise_scale:        0.02   # noise = noise_scale * std(param) * N(0,1) per weight
 
 
 # -----------------------------------------------------------------------------
@@ -127,9 +168,9 @@ checkpointing:
 # Logging / print frequency
 # -----------------------------------------------------------------------------
 logging:
-  print_every:     20    # print batch-level metrics every N batches
+  print_every:     10    # print batch-level metrics every N batches
   eval_every:       5    # run encoder quality eval every N epochs (0 = disabled)
-  eval_max_pixels: 5000  # pixels sampled per eval (larger = slower but more reliable)
+  eval_max_pixels: 20000 # 20k pixels sampled per eval (matches dataset scale)
 
 
 # -----------------------------------------------------------------------------
@@ -141,12 +182,12 @@ gee:
   project: "sustained-pod-261418"
 
   # Where GEE shards are saved (same format as sdp_data_dir above)
-  out_dir: "data/gee_shards"
+  out_dir: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/output/gee_shards"
 
   # Crop years to extract (first calendar year of each crop year)
-  crop_years: [2023]
+  crop_years: [2025]
 
-  # Time window: June 2023 -> May 2024 (12 months, 36 dekad timesteps)
+  # Time window: June 2025 -> May 2026 (12 months, 36 dekad timesteps)
   start_month: 6
   n_months: 12
 
@@ -159,8 +200,10 @@ gee:
   compositing: "dekad"
 
   # Tile sampling
-  n_tiles: 100            # number of random tiles to extract
-  points_per_tile: 64     # pixels sampled per tile
+  # Rajesh used 12 tiles × 26 AP districts = 312 tiles × 64 px = 19,968 px/year
+  # We use 50 tiles × 26 AP districts = 1,300 tiles × 64 px = 83,200 px — 4× Rajesh
+  n_tiles: 1300           # 50 tiles/district × 26 AP districts
+  points_per_tile: 64     # pixels sampled per tile (matches Rajesh's 32+32 stratification)
   tile_deg: 0.06          # tile size in degrees (~6.7 km)
 
   # WorldCereal crop labels — keep false for KD (training is label-free)
@@ -168,7 +211,7 @@ gee:
   with_worldcereal: false
 
   # Parallelism
-  workers: 4
+  workers: 8              # 2× for faster GEE extraction on multi-core agri-cluster
   seed: 42
 
   # Advanced (usually leave as-is)

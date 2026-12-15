@@ -97,8 +97,7 @@ class Era5Land:
     def _fetch(self, nodes: List[Tuple[int, int]], y: int, m: int):
         """
         Populate self.mem for the given nodes and month.
-        Nodes not yet in mem and not cached on disk are fetched from Open-Meteo
-        in batches of 50 (API limit per request).
+        Nodes not yet in mem and not cached on disk are fetched from Open-Meteo in batches of 50 (API limit per request).
         Only complete months are written to disk.
         """
         todo = []

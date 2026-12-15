@@ -1,0 +1,280 @@
+"""
+paired_store.py — Paired SDP + GEE pixel dataset for Knowledge Distillation.
+
+Each sample contains TWO preprocessings of the same geographic pixel:
+  - SDP-preprocessed (student input):  SCL cloud masking, local composite
+  - GEE-preprocessed (teacher input):  Cloud Score+ masking, GEE dekad composite
+
+The student learns to produce embeddings that match the teacher's GEE embeddings
+even though it only has access to SDP data at inference time.
+
+Matching strategy:
+  - SDP shards and GEE shards are paired by filename stem (e.g. "tile_001.npz")
+  - Within each shard, GEE features have a 'pid' key (original SDP row index)
+  - We sort GEE rows by pid to restore the original SDP ordering
+  - Only pixels present in BOTH shards are returned (inner join by pid)
+
+Usage:
+    from data.paired_store import PairedPixelDataset, paired_collate_fn
+    dataset = PairedPixelDataset("data/sdp_shards", "data/gee_shards")
+    loader  = DataLoader(dataset, batch_size=128, collate_fn=paired_collate_fn)
+    batch   = next(iter(loader))
+    # batch keys: 'x', 'dw', 'band_mask',          ← SDP (student)
+    #             'gee_x', 'gee_dw', 'gee_band_mask' ← GEE (teacher)
+    #             'latlon', 'months'                 ← shared metadata
+
+Note: 'x', 'dw', 'band_mask' are ALIASES for the SDP side.
+      make_two_view_batch() and evaluate_encoder() use those keys unchanged.
+"""
+from __future__ import annotations
+
+import glob
+from pathlib import Path
+from typing import Optional
+
+import numpy as np
+import torch
+from torch.utils.data import Dataset
+
+from vge.constants import normalize, DW_MISSING
+
+
+# ===========================================================================
+# Dataset
+# ===========================================================================
+
+class PairedPixelDataset(Dataset):
+    """
+    In-memory dataset of pixel time series loaded from paired SDP + GEE shards.
+
+    Args:
+        sdp_dir     Path to folder containing SDP *.npz shards.
+        gee_dir     Path to folder containing GEE *.npz shards (same stems as SDP).
+        max_shards  If set, only the first N matched shard pairs are loaded.
+        verbose     If True, print per-shard loading progress.
+    """
+
+    def __init__(self, sdp_dir: str, gee_dir: str,
+                 max_shards: Optional[int] = None, verbose: bool = True):
+        print(f"\n{'='*60}")
+        print(f"[PairedPixelDataset] INITIALIZING PAIRED DATA STORE")
+        print(f"{'='*60}")
+        print(f"  SDP dir : {sdp_dir}")
+        print(f"  GEE dir : {gee_dir}")
+
+        sdp_root = Path(sdp_dir)
+        gee_root = Path(gee_dir)
+
+        # --- Collect matched shard pairs ---
+        sdp_files = sorted(sdp_root.rglob("*.npz"))
+        if not sdp_files:
+            raise FileNotFoundError(
+                f"\n[PairedPixelDataset] ERROR: No .npz shards found under '{sdp_dir}'.\n"
+                f"  Run prepare_sdp_data.py first."
+            )
+
+        pairs = []
+        for sdp_path in sdp_files:
+            rel = sdp_path.relative_to(sdp_root)
+            gee_path = gee_root / rel
+            if gee_path.exists():
+                pairs.append((sdp_path, gee_path))
+            else:
+                if verbose:
+                    print(f"  [WARN] No GEE shard for {rel} — skipping")
+
+        if not pairs:
+            raise FileNotFoundError(
+                f"\n[PairedPixelDataset] ERROR: No matched SDP/GEE shard pairs found.\n"
+                f"  SDP dir  : {sdp_dir}\n"
+                f"  GEE dir  : {gee_dir}\n"
+                f"  Run gee_extract.py first to create GEE shards."
+            )
+
+        if max_shards is not None:
+            pairs = pairs[:max_shards]
+
+        print(f"  Matched shard pairs: {len(pairs)}")
+
+        # --- Load all pairs into memory ---
+        sdp_xs, sdp_dws, sdp_bms = [], [], []
+        gee_xs, gee_dws, gee_bms = [], [], []
+        latlons, monthss = [], []
+        T_ref = None
+        n_total = 0
+
+        for i, (sdp_path, gee_path) in enumerate(pairs):
+            if verbose:
+                print(f"  Loading pair {i+1}/{len(pairs)}: {sdp_path.name}", end="", flush=True)
+
+            try:
+                z_sdp = np.load(sdp_path, allow_pickle=False)
+                z_gee = np.load(gee_path, allow_pickle=False)
+            except Exception as e:
+                print(f"  [WARN] Could not load pair ({sdp_path.name}): {e} — skipping")
+                continue
+
+            if "x" not in z_sdp or "x" not in z_gee:
+                if verbose:
+                    print(f"  — missing 'x' key, skipping")
+                continue
+
+            # --- GEE: sort rows by pid to restore original SDP ordering ---
+            pid_gee = z_gee["pid"].astype(np.int64) if "pid" in z_gee else np.arange(z_gee["x"].shape[0])
+            sort_idx = np.argsort(pid_gee)
+            sorted_pids = pid_gee[sort_idx]
+
+            n_sdp = z_sdp["x"].shape[0]
+            n_gee = len(sorted_pids)
+            T_sdp = z_sdp["x"].shape[1]
+            T_gee = z_gee["x"].shape[1]
+
+            # Warn on T mismatch (GEE and SDP should have same number of timesteps)
+            if T_sdp != T_gee:
+                print(f"  [WARN] T mismatch in {sdp_path.name}: "
+                      f"SDP T={T_sdp} vs GEE T={T_gee} — skipping")
+                continue
+
+            if T_ref is None:
+                T_ref = T_sdp
+            elif T_sdp != T_ref:
+                print(f"  [WARN] T mismatch across shards in {sdp_path.name}: "
+                      f"expected {T_ref}, got {T_sdp} — skipping")
+                continue
+
+            # --- Inner join: keep only pixels present in both shards ---
+            # sorted_pids are row indices into the SDP shard (0-based)
+            # All valid pids must be in [0, n_sdp)
+            valid_pids_mask = (sorted_pids >= 0) & (sorted_pids < n_sdp)
+            if not valid_pids_mask.all():
+                sorted_pids = sorted_pids[valid_pids_mask]
+                sort_idx    = sort_idx[valid_pids_mask]
+
+            if len(sorted_pids) < n_sdp and verbose:
+                print(f"  [WARN] {sdp_path.name}: GEE has {len(sorted_pids)}/{n_sdp} pixels "
+                      f"— using intersection only")
+
+            if len(sorted_pids) == 0:
+                if verbose:
+                    print(f"  — 0 paired pixels, skipping")
+                continue
+
+            # SDP rows selected by pid
+            sdp_x_raw = z_sdp["x"][sorted_pids].astype(np.float32)   # (M, T, 17)
+            sdp_dw    = z_sdp["dw"][sorted_pids].astype(np.int64)     # (M, T)
+            sdp_ll    = z_sdp["latlon"][sorted_pids].astype(np.float32)  # (M, 2)
+
+            sdp_mo = z_sdp["months"].astype(np.float32)
+            if sdp_mo.ndim == 1:
+                sdp_mo = np.broadcast_to(sdp_mo, (n_sdp, T_ref)).copy()
+            sdp_mo = sdp_mo[sorted_pids]
+
+            # GEE rows in sorted order
+            gee_x_raw = z_gee["x"][sort_idx].astype(np.float32)      # (M, T, 17)
+            gee_dw    = z_gee["dw"][sort_idx].astype(np.int64)        # (M, T)
+
+            gee_mo = z_gee["months"].astype(np.float32)
+            if gee_mo.ndim == 1:
+                gee_mo = np.broadcast_to(gee_mo, (n_gee, T_ref)).copy()
+            gee_mo = gee_mo[sort_idx]
+
+            # --- Band masks (1 = missing) BEFORE normalization ---
+            sdp_bm = (~np.isfinite(sdp_x_raw)).astype(np.float32)   # (M, T, 17)
+            gee_bm = (~np.isfinite(gee_x_raw)).astype(np.float32)
+
+            # --- Normalize both sides ---
+            sdp_x = np.nan_to_num(normalize(sdp_x_raw), nan=0.0).astype(np.float32)
+            gee_x = np.nan_to_num(normalize(gee_x_raw), nan=0.0).astype(np.float32)
+
+            M = sdp_x.shape[0]
+            sdp_xs.append(sdp_x)
+            sdp_dws.append(sdp_dw)
+            sdp_bms.append(sdp_bm)
+            gee_xs.append(gee_x)
+            gee_dws.append(gee_dw)
+            gee_bms.append(gee_bm)
+            latlons.append(sdp_ll)
+            monthss.append(sdp_mo)
+            n_total += M
+
+            if verbose:
+                print(f"  — {M:,} paired pixels, T={T_ref}")
+
+        if not sdp_xs:
+            raise FileNotFoundError(
+                f"[PairedPixelDataset] ERROR: All shard pairs were empty or unreadable."
+            )
+
+        print(f"\n[PairedPixelDataset] Concatenating {len(sdp_xs)} pair(s) ...")
+
+        self.sdp_x    = np.concatenate(sdp_xs,  axis=0)   # (N, T, 17)
+        self.sdp_dw   = np.concatenate(sdp_dws, axis=0)   # (N, T)
+        self.sdp_bm   = np.concatenate(sdp_bms, axis=0)   # (N, T, 17)
+        self.gee_x    = np.concatenate(gee_xs,  axis=0)
+        self.gee_dw   = np.concatenate(gee_dws, axis=0)
+        self.gee_bm   = np.concatenate(gee_bms, axis=0)
+        self.latlon   = np.concatenate(latlons, axis=0)   # (N, 2)
+        self.months   = np.concatenate(monthss, axis=0)   # (N, T)
+        self.T        = T_ref
+        self.N        = len(self.sdp_x)
+
+        sdp_missing_pct = self.sdp_bm.mean() * 100
+        gee_missing_pct = self.gee_bm.mean() * 100
+
+        print(f"[PairedPixelDataset] ✓ Dataset ready")
+        print(f"  Paired pixels     : {self.N:,}")
+        print(f"  Timesteps (T)     : {self.T}")
+        print(f"  SDP missing obs   : {sdp_missing_pct:.1f}% of values are NaN → masked")
+        print(f"  GEE missing obs   : {gee_missing_pct:.1f}% of values are NaN → masked")
+        print(f"{'='*60}\n")
+
+    def __len__(self) -> int:
+        return self.N
+
+    def __getitem__(self, idx: int) -> dict:
+        return {
+            # SDP side — 'x', 'dw', 'band_mask' are aliased so make_two_view_batch
+            # and evaluate_encoder work without any changes.
+            "x":             torch.from_numpy(self.sdp_x[idx]),    # (T, 17)
+            "dw":            torch.from_numpy(self.sdp_dw[idx]),   # (T,)
+            "band_mask":     torch.from_numpy(self.sdp_bm[idx]),   # (T, 17)
+            # GEE side — teacher input
+            "gee_x":         torch.from_numpy(self.gee_x[idx]),
+            "gee_dw":        torch.from_numpy(self.gee_dw[idx]),
+            "gee_band_mask": torch.from_numpy(self.gee_bm[idx]),
+            # Shared metadata
+            "latlon":        torch.from_numpy(self.latlon[idx]),   # (2,)
+            "months":        torch.from_numpy(self.months[idx]),   # (T,)
+        }
+
+
+# ===========================================================================
+# Collate function
+# ===========================================================================
+
+def paired_collate_fn(samples: list) -> dict:
+    """Stack all fields along the batch dimension."""
+    keys = samples[0].keys()
+    return {k: torch.stack([s[k] for s in samples]) for k in keys}
+
+
+# ===========================================================================
+# Quick sanity check
+# ===========================================================================
+
+if __name__ == "__main__":
+    import sys
+    from torch.utils.data import DataLoader
+
+    sdp_dir = sys.argv[1] if len(sys.argv) > 1 else "data/sdp_shards"
+    gee_dir = sys.argv[2] if len(sys.argv) > 2 else "data/gee_shards"
+    print(f"[paired_store] Quick sanity check on '{sdp_dir}' + '{gee_dir}'")
+
+    ds     = PairedPixelDataset(sdp_dir, gee_dir, max_shards=2)
+    loader = DataLoader(ds, batch_size=16, shuffle=True, collate_fn=paired_collate_fn)
+    batch  = next(iter(loader))
+
+    print("[paired_store] Sample batch shapes:")
+    for k, v in batch.items():
+        print(f"  {k:16s}: {tuple(v.shape)}  dtype={v.dtype}")
+    print("[paired_store] ✓ paired_store.py OK")

@@ -31,6 +31,15 @@ NOTE: Use this script only if the SDP tiles are ALREADY pre-processed as
     instead, use data_prep/prepare_sdp_geotiff.py which reads them directly.
 """
 
+# ---------------------------------------------------------------------------
+# PATH BOOTSTRAP — ensures project root is on sys.path[0].
+# ---------------------------------------------------------------------------
+import sys
+from pathlib import Path as _Path
+_PROJECT_ROOT = str(_Path(__file__).resolve().parent.parent)
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
+
 # =============================================================================
 # SECTION 1: IMPORTS
 # =============================================================================

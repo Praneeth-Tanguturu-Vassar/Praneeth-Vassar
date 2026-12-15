@@ -11,6 +11,7 @@ Directory layouts expected:
     S2: {s2_root}/{year}/{month:02d}/{day:02d}/{granule}/B02.tif, B03.tif, ...SCL.tif
     S1: {s1_root}/{year}/{month:02d}/{day:02d}/{granule}/VV.tif, VH.tif
 """
+
 from data_prep.sdp.s2_reader import scan_s2_dir, s2_dekad_composite
 from data_prep.sdp.s1_reader import scan_s1_dir, s1_dekad_composite
 from data_prep.sdp.tile_decoder import TileDecoder, plan_slots

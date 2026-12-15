@@ -100,17 +100,77 @@ BAND_GROUPS = {
 
 ## 4. Knowledge Distillation Pipeline
 
+### 4a. Data Flow — Student Side (SDP GeoTIFFs)
+
+```
+   LOCAL DISK (SDP mount)
+   ┌──────────────────────────────────────────────────────────────────┐
+   │  S2 GeoTIFFs                       S1 GeoTIFFs                  │
+   │  {s2_root}/{Y}/{M}/{D}/{g}/         {s1_root}/{Y}/{M}/{D}/{g}/   │
+   │    B02.tif B03.tif ... SCL.tif        VV.tif  VH.tif            │
+   └──────────────┬──────────────────────────┬───────────────────────┘
+                  │ data_prep/sdp/s2_reader  │ data_prep/sdp/s1_reader
+                  │ SCL cloud masking        │ boxcar filter (5×5)
+                  ▼                          ▼
+          s2_dekad_composite()       s1_dekad_composite()
+                  │                          │
+                  └──────────┬───────────────┘
+                             │
+                  ┌──────────▼───────────────┐
+                  │  PUBLIC APIS (cached)    │
+                  │                          │
+                  │  ERA5-Land (Open-Meteo)  │  → data/shared_cache/era5/
+                  │    monthly TP + T2M      │     one JSON per (node, month)
+                  │                          │
+                  │  SRTM (AWS Terrarium)    │  → data/shared_cache/srtm/
+                  │    elevation + slope     │     one .npy per tile
+                  └──────────┬───────────────┘
+                             │
+                  ┌──────────▼───────────────┐
+                  │  prepare_sdp_geotiff.py  │
+                  │                          │
+                  │  Per sub-tile (256×256): │
+                  │    assemble (N,T,17) x   │
+                  │    NDVI = (B8-B4)/(B8+B4)│
+                  │    lat/lon pixel centres │
+                  └──────────┬───────────────┘
+                             │
+                  ┌──────────▼───────────────┐
+                  │  NPZ SHARDS              │
+                  │  data/sdp_shards/*.npz   │
+                  │                          │
+                  │  x      (N, T, 17) f32   │
+                  │  dw     (N, T)     i64   │
+                  │  latlon (N, 2)     f32   │
+                  │  months (N, T)     f32   │
+                  └──────────────────────────┘
+```
+
+### 4b. Data Flow — Teacher Side (GEE)
+
+```
+   GOOGLE EARTH ENGINE
+   ┌──────────────────────────────────────────────────────────────────┐
+   │  Sentinel-2 (Cloud Score+ masking, dekad composite)             │
+   │  Sentinel-1 (IW GRD, dekad composite)                           │
+   │  ERA5-Land Monthly Aggr (same values, same API source as SDP)   │
+   │  SRTM (same AWS Terrarium source, bilinear resampled)           │
+   │  Dynamic World (closest scene within ±5 days)                   │
+   └──────────────┬───────────────────────────────────────────────────┘
+                  │ gee_extract.py  (gee/extract.py)
+                  ▼
+   ┌──────────────────────────────────────────────────────────────────┐
+   │  NPZ SHARDS                                                      │
+   │  data/gee_shards/*.npz   (same schema as sdp_shards)            │
+   └──────────────────────────────────────────────────────────────────┘
+```
+
+### 4c. Training Loop
+
 ```
                     ┌──────────────────────────────────────────┐
-                    │          SDP SATELLITE DATA              │
-                    │  int16 tiles from local disk             │
-                    │  (S1, S2, ERA5, SRTM via SDP pipeline)  │
-                    └───────────────┬──────────────────────────┘
-                                    │ prepare_sdp_data.py
-                                    │ TileDecoder
-                                    ▼
-                    ┌──────────────────────────────────────────┐
                     │          NPZ TRAINING SHARDS             │
+                    │  data/sdp_shards/*.npz                   │
                     │  x (N,T,17), dw, latlon, months          │
                     └───────────────┬──────────────────────────┘
                                     │ SDPPixelDataset
@@ -156,6 +216,22 @@ BAND_GROUPS = {
                optimizer.step()   ← updates student only
 ```
 
+### 4d. Domain Gap Summary
+
+| Band group | GEE (teacher) | SDP (student) | Gap? |
+|---|---|---|---|
+| S2 | Cloud Score+ masking | SCL-based masking | Intentional — drives KD |
+| S1 | GEE dekad median | Local GeoTIFF dekad median | Minimal |
+| ERA5 | Open-Meteo API (same source) | Open-Meteo API (same source) | None |
+| SRTM | AWS Terrarium (same source) | AWS Terrarium (same source) | None |
+| NDVI | (B8−B4)/(B8+B4) | (B8−B4)/(B8+B4) | None |
+
+ERA5 and SRTM use the same public APIs on both sides, with values written
+to `data/shared_cache/` and reused. This eliminates one source of artificial
+domain gap so the student only has to adapt to the S2 compositing difference.
+
+---
+
 ## 5. Checkpoint Format
 
 ### Teacher checkpoint (input, GEE-trained):
@@ -190,23 +266,40 @@ BAND_GROUPS = {
 }
 ```
 
+---
+
 ## 6. File Dependencies
 
 ```
 kd_train.py
-├── vge/model.py          (Backbone, Encoder)
-├── vge/constants.py      (BAND_MEAN, BAND_STD, normalize)
-├── vge/losses.py         (anchor_loss)
-├── teacher_model.py      (TeacherModel)
-├── student_model.py      (StudentModel)
-├── kd_loss.py            (KDLoss)
-└── data/pixel_store.py   (SDPPixelDataset)
+├── vge/model.py              (Backbone, Encoder)
+├── vge/constants.py          (BAND_MEAN, BAND_STD, normalize)
+├── vge/losses.py             (anchor_loss)
+├── teacher_model.py          (TeacherModel)
+├── student_model.py          (StudentModel)
+├── kd_loss.py                (KDLoss)
+└── data/pixel_store.py       (SDPPixelDataset)
 
 kd_infer.py
 ├── student_model.py
-├── vge/constants.py
-└── data/tile_decoder.py  (TileDecoder)  [optional, tiles mode]
+└── vge/constants.py
 
-prepare_sdp_data.py
-└── data/tile_decoder.py  (TileDecoder, plan_slots)
+gee_extract.py
+├── gee/extract.py            (ExtractConfig, extract functions)
+├── gee/composites.py         (plan_slots, dekad helpers)
+└── gee/regions.py            (district tile planning)
+
+data_prep/prepare_sdp_geotiff.py   ← MAIN data prep
+├── data_prep/sdp/s2_reader.py     (scan_s2_dir, s2_dekad_composite)
+├── data_prep/sdp/s1_reader.py     (scan_s1_dir, s1_dekad_composite)
+├── data_prep/sdp/file_io.py       (read_to_grid, dataset cache)
+├── data_prep/apis/era5.py         (Era5Land)
+├── data_prep/apis/srtm.py         (Terrain)
+└── gee/composites.py              (plan_slots — shared with GEE side)
+
+data_prep/prepare_sdp_data.py      ← LEGACY data prep (int16 .npy tiles)
+└── data_prep/sdp/tile_decoder.py  (TileDecoder, plan_slots)
+
+check_nodata.py
+└── (reads NPZ shards directly — no imports from this project)
 ```

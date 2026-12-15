@@ -31,6 +31,19 @@ Usage:
 Run from the project root (GEE_SDP_KD/), not from inside data_prep/.
 """
 
+# ---------------------------------------------------------------------------
+# PATH BOOTSTRAP — must be before any project imports.
+# When running `python data_prep/prepare_sdp_geotiff.py`, Python puts
+# data_prep/ at sys.path[0], which makes `import gee` find data_prep/gee/
+# instead of the top-level gee/ package. Inserting the project root at [0]
+# fixes this. No PYTHONPATH= prefix needed after this.
+# ---------------------------------------------------------------------------
+import sys
+from pathlib import Path as _Path
+_PROJECT_ROOT = str(_Path(__file__).resolve().parent.parent)
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
+
 # =============================================================================
 # SECTION 1: IMPORTS
 # =============================================================================

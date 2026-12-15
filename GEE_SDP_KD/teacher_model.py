@@ -41,8 +41,7 @@ class TeacherModel(nn.Module):
         max_sequence_length Model max timesteps (must be >= T in training data).
     """
 
-    def __init__(self, checkpoint_path: str, device: str = "cpu",
-                 max_sequence_length: int = 36):
+    def __init__(self, checkpoint_path: str, device: str = "cpu", max_sequence_length: int = 36):
         super().__init__()
 
         print(f"\n{'='*60}")

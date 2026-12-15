@@ -17,6 +17,7 @@ SDP S1 files store values as int16 = dB × 100.
 Directory structure expected:
     {s1_root}/{year}/{month:02d}/{day:02d}/{granule_dir}/VV.tif, VH.tif
 """
+  
 from __future__ import annotations
 
 import datetime as dt
@@ -48,9 +49,20 @@ def scan_s1_dir(
     """
     Scan the SDP S1 directory tree and build a date-ordered product list.
 
+    Auto-detects two directory layouts:
+
+    Layout A — Standard (VV/VH files inside the same granule dir):
+        {s1_root}/{year}/{month}/{day}/{granule}/VV.tif
+        {s1_root}/{year}/{month}/{day}/{granule}/VH.tif
+
+    Layout B — SDP polarization-separated (each polarization in its own subtree):
+        {s1_root}/C-SAR/L1/VV/{year}/{month}/{day}/{granule}/*.tif
+        {s1_root}/C-SAR/L1/VH/{year}/{month}/{day}/{granule}/*.tif
+        Layout B is selected automatically when C-SAR/L1/VV or C-SAR/L1/VH exists
+        under s1_root. The .tif files can have any name (granule ID).
+
     Args:
-        s1_root      Root of the S1 tree:
-                     {s1_root}/{year}/{month:02d}/{day:02d}/{granule}/VV.tif, VH.tif
+        s1_root      Root of the S1 tree (see layouts above).
         start_date   First date to include (inclusive).
         end_date     Last date to exclude (exclusive).
 
@@ -64,6 +76,14 @@ def scan_s1_dir(
         print(f"  [S1] WARNING: s1_root does not exist: {s1_root}")
         return []
 
+    # --- Auto-detect Layout B (SDP polarization-separated structure) ---
+    pol_vv_root = s1_root / "C-SAR" / "L1" / "VV"
+    pol_vh_root = s1_root / "C-SAR" / "L1" / "VH"
+    if pol_vv_root.exists() or pol_vh_root.exists():
+        print(f"  [S1] Detected SDP polarization-separated layout (C-SAR/L1/VV + VH)")
+        return _scan_s1_sdp_layout(pol_vv_root, pol_vh_root, start_date, end_date, s1_root)
+
+    # --- Layout A: standard {year}/{month}/{day}/{granule}/VV.tif VH.tif ---
     products: Dict[str, List[Dict[str, str]]] = {}   # date_str → list of {VV, VH}
     for year_dir in sorted(s1_root.iterdir()):
         if not year_dir.is_dir():
@@ -109,6 +129,85 @@ def scan_s1_dir(
     n_days  = len(set(d for d, _ in out))
     n_prods = len(out)
     print(f"  [S1] Scanned {s1_root}  →  {n_days} unique dates, {n_prods} products")
+    return out
+
+
+def _scan_s1_sdp_layout(
+    pol_vv_root: Path,
+    pol_vh_root: Path,
+    start_date: dt.date,
+    end_date: dt.date,
+    display_root: Path,
+) -> List[Tuple[str, Dict[str, str]]]:
+    """
+    Scan SDP polarization-separated S1 layout.
+
+    Directory structure:
+        {pol_root}/{year}/{month}/{day}/{granule}/*.tif
+
+    VV and VH are paired by (date_str, granule_key). The .tif file inside
+    each granule directory can have any name (the granule ID is used as the key).
+    """
+
+    def _scan_pol(pol_root: Path, label: str) -> Dict[Tuple[str, str], str]:
+        """Return {(date_str, granule_key): tif_path} for one polarization."""
+        out: Dict[Tuple[str, str], str] = {}
+        if not pol_root.exists():
+            print(f"  [S1] WARNING: polarization root not found: {pol_root}")
+            return out
+        for year_dir in sorted(pol_root.iterdir()):
+            if not year_dir.is_dir():
+                continue
+            try:
+                year = int(year_dir.name)
+            except ValueError:
+                continue
+            for month_dir in sorted(year_dir.iterdir()):
+                if not month_dir.is_dir():
+                    continue
+                try:
+                    month = int(month_dir.name)
+                except ValueError:
+                    continue
+                for day_dir in sorted(month_dir.iterdir()):
+                    if not day_dir.is_dir():
+                        continue
+                    try:
+                        day  = int(day_dir.name)
+                        date = dt.date(year, month, day)
+                    except (ValueError, OverflowError):
+                        continue
+                    if not (start_date <= date < end_date):
+                        continue
+                    date_str = f"{year}{month:02d}{day:02d}"
+                    for granule_dir in sorted(day_dir.iterdir()):
+                        if not granule_dir.is_dir():
+                            continue
+                        # Pick first .tif file in the granule directory
+                        tifs = [f for f in granule_dir.iterdir()
+                                if f.suffix.lower() in (".tif", ".tiff")]
+                        if tifs:
+                            out[(date_str, granule_dir.name)] = str(tifs[0])
+        return out
+
+    vv_map = _scan_pol(pol_vv_root, "VV")
+    vh_map = _scan_pol(pol_vh_root, "VH")
+
+    # Inner join: keep only products where both VV and VH exist
+    products: Dict[str, List[Dict[str, str]]] = {}
+    for key, vv_path in vv_map.items():
+        if key in vh_map:
+            date_str, _ = key
+            products.setdefault(date_str, []).append({"VV": vv_path, "VH": vh_map[key]})
+
+    out: List[Tuple[str, Dict[str, str]]] = []
+    for date_str in sorted(products):
+        for pols in products[date_str]:
+            out.append((date_str, pols))
+
+    n_days  = len(set(d for d, _ in out))
+    n_prods = len(out)
+    print(f"  [S1] Scanned {display_root}  →  {n_days} unique dates, {n_prods} products (SDP layout)")
     return out
 
 

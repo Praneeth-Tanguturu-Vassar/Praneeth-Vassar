@@ -101,16 +101,19 @@ class StudentModel(nn.Module):
             print(f"  Student initialized with Xavier random weights ✓")
 
         # -------------------------------------------------------------------
-        # STEP 4: Extract encoder (discard decoder)
+        # STEP 4: Keep full backbone (encoder + decoder).
+        # Decoder is needed for the MAE reconstruction loss.
         # -------------------------------------------------------------------
-        self.encoder = backbone.encoder   # Decoder not needed for KD
+        self.backbone = backbone
+        self.encoder  = backbone.encoder   # shortcut used throughout training
+        self.decoder  = backbone.decoder   # used in MAE loss forward pass
 
         # -------------------------------------------------------------------
         # STEP 5: Ensure ALL parameters are trainable
         # -------------------------------------------------------------------
         trainable_count = 0
         frozen_count = 0
-        for name, param in self.encoder.named_parameters():
+        for name, param in self.backbone.named_parameters():
             if not param.requires_grad:
                 # pos_embed and month_embed are non-learnable by design (sinusoid / frozen table)
                 # This is correct — only the learned parameters should be trainable
@@ -125,15 +128,15 @@ class StudentModel(nn.Module):
         # -------------------------------------------------------------------
         # STEP 6: Move to device and set train mode
         # -------------------------------------------------------------------
-        self.encoder.to(self._device)
-        self.encoder.train()
+        self.backbone.to(self._device)
+        self.backbone.train()
         print(f"  Model moved to {self._device} and set to train() mode ✓")
 
         # -------------------------------------------------------------------
         # STEP 7: Print parameter counts
         # -------------------------------------------------------------------
-        total_params     = sum(p.numel() for p in self.encoder.parameters())
-        learnable_params = sum(p.numel() for p in self.encoder.parameters() if p.requires_grad)
+        total_params     = sum(p.numel() for p in self.backbone.parameters())
+        learnable_params = sum(p.numel() for p in self.backbone.parameters() if p.requires_grad)
         print(f"  Total parameters     : {total_params:,}")
         print(f"  Learnable parameters : {learnable_params:,}")
         print(f"[StudentModel] ✓ Student ready — TRAINABLE")
@@ -159,6 +162,36 @@ class StudentModel(nn.Module):
             band_mask = torch.zeros_like(x)
         return self.encoder(x, dw, latlons, months, band_mask)
 
+    def perturb_weights(self, noise_scale: float = 0.02):
+        """
+        Apply scale-proportional Gaussian noise to all trainable encoder weights.
+
+        For each parameter p:
+            p += noise_scale * std(p) * N(0, 1)
+
+        This is Gaussian noise (bell-curve shaped, most values near 0, rare
+        large values).  It is scale-aware: a weight with std=0.5 gets noise
+        of magnitude ~0.01, while a weight with std=0.001 gets noise ~0.00002.
+        This prevents small weights from being destroyed by large perturbations.
+
+        Called automatically by kd_train.py if eff_rank stagnates after
+        noise_trigger.check_epoch epochs.
+
+        Args:
+            noise_scale  float   fraction of each weight's std to use as noise
+                                 (default 0.02 = 2% of std)
+        """
+        n_perturbed = 0
+        with torch.no_grad():
+            for name, param in self.encoder.named_parameters():
+                if param.requires_grad and param.numel() > 1:
+                    sigma = param.std().item()
+                    if sigma > 0:
+                        param.add_(noise_scale * sigma * torch.randn_like(param))
+                        n_perturbed += 1
+        print(f"  [perturb_weights] Applied Gaussian noise to {n_perturbed} "
+              f"parameter tensors  (noise_scale={noise_scale})")
+
     def save_checkpoint(self, path: str, epoch: int, optimizer_state: dict = None,
                         loss: float = None, extra: dict = None):
         """
@@ -174,6 +207,7 @@ class StudentModel(nn.Module):
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         ckpt = {
             "student": self.encoder.state_dict(),
+            "student_decoder": self.decoder.state_dict(),
             "epoch": epoch,
             "max_sequence_length": self.encoder.max_sequence_length,
         }
@@ -212,7 +246,7 @@ class StudentModel(nn.Module):
         return student
 
     def num_parameters(self) -> int:
-        return sum(p.numel() for p in self.encoder.parameters())
+        return sum(p.numel() for p in self.backbone.parameters())
 
     def num_trainable_parameters(self) -> int:
-        return sum(p.numel() for p in self.encoder.parameters() if p.requires_grad)
+        return sum(p.numel() for p in self.backbone.parameters() if p.requires_grad)

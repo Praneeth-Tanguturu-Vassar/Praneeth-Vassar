@@ -57,13 +57,16 @@ try:
 except ImportError:
     raise ImportError("[ERROR] pyyaml not found. Run: pip install pyyaml")
 
-from vge.model       import Backbone
-from teacher_model   import TeacherModel
-from student_model   import StudentModel
-from kd_loss         import KDLoss, embedding_stats
-from data.pixel_store import SDPPixelDataset, sdp_collate_fn
+from vge.model        import Backbone
+from vge.ssl_heads    import (Projector, CurveHead,
+                               barlow_twins, curve_loss, mae_loss)
+from teacher_model    import TeacherModel
+from student_model    import StudentModel
+from kd_loss          import KDLoss, embedding_stats
+from data.paired_store import PairedPixelDataset, paired_collate_fn
+from data.two_view     import make_two_view_batch
 
-print("  [OK] local modules (vge, teacher_model, student_model, kd_loss, data)")
+print("  [OK] local modules (vge, ssl_heads, teacher_model, student_model, kd_loss, data)")
 print("SECTION 1: ✓ All imports successful\n")
 
 
@@ -219,21 +222,37 @@ with open(cfg_path) as f:
     C = yaml.safe_load(f)
 
 # Extract commonly used sub-configs
-P   = C["paths"]
-TR  = C["training"]
-OPT = C["optimizer"]
-CKP = C["checkpointing"]
-LOG = C["logging"]
-LSS = C["loss"]
-STU = C["student"]
+P      = C["paths"]
+TR     = C["training"]
+OPT    = C["optimizer"]
+CKP    = C["checkpointing"]
+LOG    = C["logging"]
+LSS    = C["loss"]
+STU    = C["student"]
+LW     = C.get("loss_weights", {"mae": 1.0, "bt": 0.5, "curve": 0.2,
+                                 "kd_start": 1.0, "kd_end": 0.1})
+SSL_CFG = C.get("ssl_window",  {"mask_ratio": 0.75,
+                                  "strategy_probs": [0.2, 0.2, 0.2, 0.2, 0.2],
+                                  "view_keep_optical": [0.4, 1.0],
+                                  "view_keep_radar": [0.5, 1.0]})
+NOISE   = C.get("noise_trigger", {"check_epoch": 7,
+                                    "eff_rank_min_delta": 0.5,
+                                    "noise_scale": 0.02})
+
+GEE_DATA_DIR = C.get("gee", {}).get("out_dir", "data/gee_shards")
 
 print(f"  teacher_checkpoint : {P['teacher_checkpoint']}")
 print(f"  sdp_data_dir       : {P['sdp_data_dir']}")
+print(f"  gee_data_dir       : {GEE_DATA_DIR}")
 print(f"  run_dir            : {P['run_dir']}")
 print(f"  epochs             : {TR['epochs']}")
 print(f"  batch_size         : {TR['batch_size']}")
-print(f"  loss type          : {LSS['type']}")
+print(f"  loss type (KD)     : {LSS['type']}")
 print(f"  student init       : {STU['init']}")
+print(f"  loss_weights       : mae={LW['mae']} bt={LW['bt']} curve={LW['curve']} "
+      f"kd={LW['kd_start']}→{LW['kd_end']}")
+print(f"  mask_ratio         : {SSL_CFG['mask_ratio']}")
+print(f"  noise trigger epoch: {NOISE['check_epoch']}")
 print("SECTION 3: ✓ Configuration loaded\n")
 
 
@@ -251,7 +270,9 @@ torch.manual_seed(SEED)
 if torch.cuda.is_available():
     torch.cuda.manual_seed_all(SEED)
 
-print(f"  Seed set to {SEED} for: random, numpy, torch, torch.cuda")
+SSL_RNG = np.random.default_rng(SEED)   # numpy RNG for two-view masking
+
+print(f"  Seed set to {SEED} for: random, numpy, torch, torch.cuda, ssl_rng")
 print("SECTION 4: ✓ Seeds fixed — training is reproducible\n")
 
 
@@ -361,14 +382,36 @@ print("SECTION 8: ✓ Student ready, all learned parameters trainable\n")
 
 
 # =============================================================================
-# SECTION 9: DATA LOADING — SDP NPZ SHARDS
+# SECTION 8b: SSL HEADS — PROJECTOR + CURVEHEAD
 # =============================================================================
 print("="*70)
-print("SECTION 9: LOADING SDP TRAINING DATA")
+print("SECTION 8b: INITIALIZING SSL HEADS (Projector + CurveHead)")
 print("="*70)
 
-dataset = SDPPixelDataset(
-    data_dir=P["sdp_data_dir"],
+projector  = Projector(d=128, h=512).to(DEVICE)
+curve_head = CurveHead(d=128).to(DEVICE)
+projector.train()
+curve_head.train()
+
+print(f"  Projector  : Linear(128->512)->BN->ReLU->Linear->BN->ReLU->Linear")
+print(f"  CurveHead  : Linear(129->256)->GELU->Linear(256->36) -> (B,12,3)")
+proj_params  = sum(p.numel() for p in projector.parameters())
+curve_params = sum(p.numel() for p in curve_head.parameters())
+print(f"  Projector  parameters: {proj_params:,}")
+print(f"  CurveHead  parameters: {curve_params:,}")
+print("SECTION 8b: ✓ SSL heads ready\n")
+
+
+# =============================================================================
+# SECTION 9: DATA LOADING — PAIRED SDP + GEE NPZ SHARDS
+# =============================================================================
+print("="*70)
+print("SECTION 9: LOADING PAIRED SDP + GEE TRAINING DATA")
+print("="*70)
+
+dataset = PairedPixelDataset(
+    sdp_dir=P["sdp_data_dir"],
+    gee_dir=GEE_DATA_DIR,
     max_shards=args.max_shards,
     verbose=True,
 )
@@ -378,7 +421,7 @@ train_loader = DataLoader(
     batch_size=TR["batch_size"],
     shuffle=True,
     num_workers=TR.get("num_workers", 0),
-    collate_fn=sdp_collate_fn,
+    collate_fn=paired_collate_fn,
     pin_memory=(DEVICE.type == "cuda"),
     drop_last=True,    # keep batch size constant
 )
@@ -398,7 +441,9 @@ print("SECTION 10: OPTIMIZER AND SCHEDULER SETUP")
 print("="*70)
 
 optimizer = torch.optim.AdamW(
-    student.parameters(),
+    list(student.parameters()) +
+    list(projector.parameters()) +
+    list(curve_head.parameters()),
     lr=OPT["lr"],
     weight_decay=OPT.get("weight_decay", 0.05),
     betas=tuple(OPT.get("betas", [0.9, 0.95])),
@@ -430,8 +475,13 @@ kd_loss_fn = KDLoss(
     cosine_weight=LSS.get("cosine_weight", 1.0),
     mse_weight=LSS.get("mse_weight", 0.0),
 )
-print(f"  Loss type     : {kd_loss_fn.name()}")
-print("SECTION 11: ✓ Loss function ready\n")
+print(f"  Loss 1 (KD)    : {kd_loss_fn.name()}  weight {LW['kd_start']}→{LW['kd_end']} (cosine decay)")
+print(f"  Loss 2 (MAE)   : MSE on hidden bands + CE on hidden DW  weight {LW['mae']}")
+print(f"  Loss 3 (BT)    : Barlow Twins cross-correlation          weight {LW['bt']}")
+print(f"  Loss 4 (Curve) : Smooth-L1 on monthly NDVI/VV/VH        weight {LW['curve']}")
+print(f"  Combined       : {LW['mae']}*l_mae + {LW['bt']}*l_bt + "
+      f"{LW['curve']}*l_curve + kd_w*l_kd")
+print("SECTION 11: ✓ Loss functions ready\n")
 
 
 # =============================================================================
@@ -445,11 +495,20 @@ start_epoch = 0
 best_loss   = float("inf")
 global_step = 0
 
-last_ckpt = ckpt_dir / "last.pt"
-if args.resume and last_ckpt.exists():
+# Find the most recent sdp_last_*.pt checkpoint (sorted by epoch number in filename)
+_last_candidates = sorted(ckpt_dir.glob("sdp_last_e*.pt"))
+last_ckpt = _last_candidates[-1] if _last_candidates else None
+
+if args.resume and last_ckpt is not None:
     print(f"  Resuming from: {last_ckpt}")
     ck = torch.load(last_ckpt, map_location="cpu", weights_only=False)
     student.encoder.load_state_dict(ck["student"])
+    if "student_decoder" in ck:
+        student.decoder.load_state_dict(ck["student_decoder"])
+    if "projector" in ck:
+        projector.load_state_dict(ck["projector"])
+    if "curve_head" in ck:
+        curve_head.load_state_dict(ck["curve_head"])
     optimizer.load_state_dict(ck["optimizer"])
     start_epoch = ck["epoch"] + 1
     best_loss   = ck.get("best_loss", float("inf"))
@@ -457,7 +516,7 @@ if args.resume and last_ckpt.exists():
     print(f"  Resumed from epoch {ck['epoch']}, best_loss={best_loss:.6f}")
     print(f"  Continuing from epoch {start_epoch}")
 elif args.resume:
-    print(f"  --resume set but no checkpoint found at {last_ckpt}")
+    print(f"  --resume set but no sdp_last_e*.pt found in {ckpt_dir}")
     print(f"  Starting fresh from epoch 0")
 else:
     print(f"  Fresh training start (no --resume)")
@@ -515,7 +574,14 @@ print("="*70)
 print(f"  Epochs         : {start_epoch} → {TR['epochs']-1}")
 print(f"  Steps / epoch  : {len(train_loader)}")
 print(f"  Total steps    : {total_steps}")
+print(f"  Losses         : MAE + Barlow Twins + Curve + KD")
+print(f"  Noise trigger  : epoch >= {NOISE['check_epoch']}, "
+      f"min eff_rank delta = {NOISE['eff_rank_min_delta']}")
 print()
+
+# Noise trigger state
+_noise_applied      = False
+_last_eval_eff_rank = None
 
 log_file = open(run_dir / "train_log.jsonl", "a")
 
@@ -527,10 +593,21 @@ for epoch in range(start_epoch, TR["epochs"]):
           f"best_loss={best_loss:.6f}  lr={optimizer.param_groups[0]['lr']:.2e}")
     print(f"{'─'*70}")
 
-    student.encoder.train()
-    t0            = time.time()
-    epoch_losses  = []
-    epoch_cos_sim = []
+    student.backbone.train()
+    projector.train()
+    curve_head.train()
+    t0             = time.time()
+    epoch_losses   = []
+    epoch_cos_sim  = []
+    epoch_mae_vals = []
+    epoch_bt_vals  = []
+    epoch_cv_vals  = []
+
+    # KD weight: cosine decay from kd_start to kd_end
+    kd_progress = epoch / max(1, TR["epochs"] - 1)
+    kd_w = LW["kd_end"] + 0.5 * (LW["kd_start"] - LW["kd_end"]) * (
+        1.0 + math.cos(math.pi * kd_progress)
+    )
 
     for batch_idx, batch in enumerate(train_loader):
 
@@ -544,28 +621,100 @@ for epoch in range(start_epoch, TR["epochs"]):
         for g in optimizer.param_groups:
             g["lr"] = OPT["lr"] * lr_scale
 
-        # ----- Move batch to device -----
-        x          = batch["x"].to(DEVICE)           # (B, T, 17)
-        dw         = batch["dw"].to(DEVICE)           # (B, T)
-        latlon     = batch["latlon"].to(DEVICE)       # (B, 2)
-        months     = batch["months"].to(DEVICE)       # (B, T)
-        band_mask  = batch["band_mask"].to(DEVICE)    # (B, T, 17)
+        # ----- Build two-view SSL batch from the standard SDP batch -----
+        ssl = make_two_view_batch(batch, SSL_CFG, SSL_RNG)
 
-        # ----- TEACHER forward pass (frozen, no grad) -----
+        # ----- Move all tensors to device -----
+        latlon     = ssl["latlon"].to(DEVICE)          # (B, 2)
+        months     = ssl["months"].to(DEVICE)          # (B, T)
+
+        full_x     = ssl["full_x"].to(DEVICE)          # (B, T, 17)  SDP
+        full_bm    = ssl["full_band_mask"].to(DEVICE)  # (B, T, 17)  SDP
+        full_dw    = ssl["full_dw"].to(DEVICE)         # (B, T)      SDP
+
+        # GEE tensors for teacher (same pixel, different preprocessing)
+        gee_x      = batch["gee_x"].to(DEVICE)             # (B, T, 17)
+        gee_bm     = batch["gee_band_mask"].to(DEVICE)     # (B, T, 17)
+        gee_dw     = batch["gee_dw"].to(DEVICE)            # (B, T)
+
+        a_x        = ssl["a_x"].to(DEVICE)
+        a_bm       = ssl["a_band_mask"].to(DEVICE)
+        a_dw       = ssl["a_dw"].to(DEVICE)
+        a_mae_tok  = ssl["a_mae_tok"]                  # numpy (B,T,10) — stays CPU
+
+        b_x        = ssl["b_x"].to(DEVICE)
+        b_bm       = ssl["b_band_mask"].to(DEVICE)
+        b_dw       = ssl["b_dw"].to(DEVICE)
+        b_mae_tok  = ssl["b_mae_tok"]                  # numpy (B,T,10)
+
+        curves     = ssl["curves"].to(DEVICE)          # (B, 12, 3)
+        ctx        = ssl["ctx"].to(DEVICE)             # (B, 1)
+
+        # =================================================================
+        # LOSS 1 — KD: teacher embedding vs student embedding (full seq)
+        # Teacher is frozen; receives GEE-preprocessed data for the same pixels.
+        # Student receives SDP-preprocessed data. This is the domain gap the KD
+        # loss bridges: student learns to embed SDP data like the teacher embeds GEE.
+        # =================================================================
         with torch.no_grad():
-            teacher_emb = teacher(x, dw, latlon, months, band_mask)   # (B, 128)
+            teacher_emb = teacher(gee_x, gee_dw, latlon, months, gee_bm)  # (B,128)
 
-        # ----- STUDENT forward pass (trainable, with grad) -----
-        student_emb = student(x, dw, latlon, months, band_mask)       # (B, 128)
+        # Student full-sequence embedding (for KD + Curve)
+        student_emb = student(full_x, full_dw, latlon, months, full_bm)      # (B,128)
+        l_kd = kd_loss_fn(student_emb, teacher_emb)
 
-        # ----- Compute KD loss -----
-        loss = kd_loss_fn(student_emb, teacher_emb)
+        # =================================================================
+        # LOSS 2 — MAE: reconstruct hidden tokens from view A and view B
+        # Uses encode() (returns tokens) + decoder (predicts bands)
+        # =================================================================
+        pooled_a, tokens_a, keep_a = student.encoder.encode(
+            a_x, a_dw, latlon, months, a_bm
+        )
+        pred_a, dw_logits_a = student.decoder(tokens_a, keep_a, months)
 
-        # ----- Backpropagate through student ONLY -----
+        pooled_b, tokens_b, keep_b = student.encoder.encode(
+            b_x, b_dw, latlon, months, b_bm
+        )
+        pred_b, dw_logits_b = student.decoder(tokens_b, keep_b, months)
+
+        l_mae_a, _, _ = mae_loss(pred_a, dw_logits_a,
+                                  full_x, full_bm, full_dw, a_mae_tok)
+        l_mae_b, _, _ = mae_loss(pred_b, dw_logits_b,
+                                  full_x, full_bm, full_dw, b_mae_tok)
+        l_mae = 0.5 * (l_mae_a + l_mae_b)
+
+        # =================================================================
+        # LOSS 3 — Barlow Twins: projections of view A and B embeddings
+        # Prevents embedding collapse, keeps all 128 dims useful.
+        # =================================================================
+        za = projector(pooled_a)
+        zb = projector(pooled_b)
+        l_bt = barlow_twins(za, zb)
+
+        # =================================================================
+        # LOSS 4 — Curve: predict monthly NDVI/VV/VH from full embedding
+        # Keeps phenology (crop growth cycle) information in the embedding.
+        # =================================================================
+        pred_curves = curve_head(student_emb, ctx)
+        l_curve = curve_loss(pred_curves, curves)
+
+        # =================================================================
+        # COMBINED LOSS
+        # loss = 1.0*l_mae + 0.5*l_bt + 0.2*l_curve + kd_w*l_kd
+        # =================================================================
+        loss = (LW["mae"]   * l_mae   +
+                LW["bt"]    * l_bt    +
+                LW["curve"] * l_curve +
+                kd_w        * l_kd)
+
+        # ----- Backpropagate through student + projector + curve_head -----
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         grad_norm = torch.nn.utils.clip_grad_norm_(
-            student.parameters(), CLIP_GRAD
+            list(student.parameters()) +
+            list(projector.parameters()) +
+            list(curve_head.parameters()),
+            CLIP_GRAD,
         )
         optimizer.step()
 
@@ -576,14 +725,19 @@ for epoch in range(start_epoch, TR["epochs"]):
             F.cosine_similarity(student_emb.detach(), teacher_emb.detach(), dim=-1).mean()
         )
         epoch_cos_sim.append(cos_sim)
+        epoch_mae_vals.append(float(l_mae.detach()))
+        epoch_bt_vals.append(float(l_bt.detach()))
+        epoch_cv_vals.append(float(l_curve.detach()))
         global_step += 1
 
         # ----- Per-batch logging -----
         if batch_idx % LOG.get("print_every", 20) == 0:
             print(f"  ep={epoch:04d} | batch={batch_idx:04d}/{len(train_loader)-1:04d} | "
-                  f"loss={loss_val:.6f} | cos_sim={cos_sim:.4f} | "
-                  f"lr={optimizer.param_groups[0]['lr']:.2e} | "
-                  f"grad_norm={float(grad_norm):.3f}")
+                  f"loss={loss_val:.5f} "
+                  f"(mae={float(l_mae.detach()):.4f} bt={float(l_bt.detach()):.4f} "
+                  f"cv={float(l_curve.detach()):.4f} kd={float(l_kd.detach()):.4f}) | "
+                  f"cos={cos_sim:.4f} kd_w={kd_w:.3f} "
+                  f"lr={optimizer.param_groups[0]['lr']:.2e} gn={float(grad_norm):.3f}")
 
     # ----- Epoch summary -----
     epoch_loss    = float(np.mean(epoch_losses))
@@ -594,6 +748,10 @@ for epoch in range(start_epoch, TR["epochs"]):
     print(f"\n  ── Epoch {epoch:04d} Summary ──")
     print(f"     Mean loss      : {epoch_loss:.6f} {'← BEST' if is_best else ''}")
     print(f"     Mean cos_sim   : {epoch_cos_avg:.4f}  (target → 1.0)")
+    print(f"     Mean MAE       : {float(np.mean(epoch_mae_vals)):.5f}")
+    print(f"     Mean BT        : {float(np.mean(epoch_bt_vals)):.5f}")
+    print(f"     Mean Curve     : {float(np.mean(epoch_cv_vals)):.5f}")
+    print(f"     KD weight      : {kd_w:.3f}")
     print(f"     Elapsed        : {elapsed:.1f}s")
     print(f"     Global step    : {global_step}")
 
@@ -606,9 +764,12 @@ for epoch in range(start_epoch, TR["epochs"]):
         print(f"\n  ── Encoder Quality Eval (epoch {epoch}) ──────────────")
         ep_eval = evaluate_encoder(student, train_loader, DEVICE,
                                    max_pixels=eval_max_pixels)
-        student.encoder.train()   # restore train mode after eval()
+        # Restore train mode for all trainable modules
+        student.backbone.train()
+        projector.train()
+        curve_head.train()
+
         def _cmp(v, b):
-            """Format a metric with a ▲/▼/= arrow vs the teacher baseline."""
             if v is None or b is None:
                 return str(v)
             arr = "▲" if v > b else ("▼" if v < b else "=")
@@ -619,15 +780,42 @@ for epoch in range(start_epoch, TR["epochs"]):
         print(f"     mean_norm : {_cmp(ep_eval['mean_norm'], base_eval.get('mean_norm'))}")
         print(f"  ──────────────────────────────────────────────────────")
 
+        # ------------------------------------------------------------------
+        # Gaussian noise trigger: if eff_rank stagnates after check_epoch,
+        # inject scale-proportional noise to the student encoder weights.
+        # Applied ONCE only.
+        # ------------------------------------------------------------------
+        cur_rank = ep_eval.get("eff_rank")
+        if (not _noise_applied
+                and epoch >= NOISE["check_epoch"]
+                and cur_rank is not None
+                and _last_eval_eff_rank is not None):
+            delta = cur_rank - _last_eval_eff_rank
+            if delta < NOISE["eff_rank_min_delta"]:
+                print(f"\n  !! NOISE TRIGGER !! eff_rank delta={delta:.3f} < "
+                      f"{NOISE['eff_rank_min_delta']}")
+                print(f"     Applying Gaussian weight perturbation "
+                      f"(noise_scale={NOISE['noise_scale']}) ...")
+                student.perturb_weights(noise_scale=NOISE["noise_scale"])
+                _noise_applied = True
+                print(f"     Noise applied. Will not apply again this run.")
+        if cur_rank is not None:
+            _last_eval_eff_rank = cur_rank
+
     # ----- Write JSON log -----
     log_record = {
         "epoch":        epoch,
         "loss":         epoch_loss,
         "cos_sim_mean": epoch_cos_avg,
+        "mae_mean":     float(np.mean(epoch_mae_vals)),
+        "bt_mean":      float(np.mean(epoch_bt_vals)),
+        "curve_mean":   float(np.mean(epoch_cv_vals)),
+        "kd_weight":    round(kd_w, 4),
         "lr":           optimizer.param_groups[0]["lr"],
         "elapsed_s":    round(elapsed, 1),
         "global_step":  global_step,
         "is_best":      is_best,
+        "noise_applied": _noise_applied,
     }
     if ep_eval is not None:
         log_record["eval"] = ep_eval
@@ -637,34 +825,43 @@ for epoch in range(start_epoch, TR["epochs"]):
     # ----- Checkpoint saving -----
     ckpt_payload = {
         "student":               student.encoder.state_dict(),
+        "student_decoder":       student.decoder.state_dict(),
+        "projector":             projector.state_dict(),
+        "curve_head":            curve_head.state_dict(),
         "optimizer":             optimizer.state_dict(),
         "epoch":                 epoch,
         "loss":                  epoch_loss,
         "best_loss":             best_loss,
         "global_step":           global_step,
+        "kd_weight":             kd_w,
+        "noise_applied":         _noise_applied,
         "max_sequence_length":   student.encoder.max_sequence_length,
         "config":                C,
     }
 
-    # Always save last
-    torch.save(ckpt_payload, ckpt_dir / "last.pt")
-    print(f"  Saved: {ckpt_dir / 'last.pt'}")
+    # Always save last — delete previous sdp_last_* first so only one exists
+    for _old_last in ckpt_dir.glob("sdp_last_e*.pt"):
+        _old_last.unlink()
+    last_path = ckpt_dir / f"sdp_last_e{epoch:04d}.pt"
+    torch.save(ckpt_payload, last_path)
+    print(f"  Saved: {last_path}")
 
-    # Save best
+    # Save best — keep all sdp_best_* (or delete old ones via keep_last below)
     if is_best:
-        torch.save(ckpt_payload, ckpt_dir / "best.pt")
-        print(f"  Saved: {ckpt_dir / 'best.pt'}  (new best!)")
+        best_path = ckpt_dir / f"sdp_best_e{epoch:04d}.pt"
+        torch.save(ckpt_payload, best_path)
+        print(f"  Saved: {best_path}  (new best!)")
 
-    # Save periodic checkpoint
+    # Save periodic checkpoint every save_every epochs
     save_every = CKP.get("save_every", 5)
     if (epoch + 1) % save_every == 0:
-        ep_path = ckpt_dir / f"epoch_{epoch:04d}.pt"
+        ep_path = ckpt_dir / f"sdp_epoch_{epoch:04d}.pt"
         torch.save(ckpt_payload, ep_path)
         print(f"  Saved: {ep_path}")
 
         # Clean up old periodic checkpoints (keep last N)
         keep_last = CKP.get("keep_last", 3)
-        periodic   = sorted(ckpt_dir.glob("epoch_*.pt"))
+        periodic   = sorted(ckpt_dir.glob("sdp_epoch_*.pt"))
         for old in periodic[:-keep_last]:
             old.unlink()
             print(f"  Removed old checkpoint: {old.name}")
@@ -679,7 +876,8 @@ print("="*70)
 print(f"  Best loss      : {best_loss:.6f}")
 print(f"  Total epochs   : {TR['epochs']}")
 print(f"  Total steps    : {global_step}")
-print(f"  Best checkpoint: {ckpt_dir / 'best.pt'}")
+best_ckpts = sorted(ckpt_dir.glob("sdp_best_e*.pt"))
+print(f"  Best checkpoint: {best_ckpts[-1] if best_ckpts else ckpt_dir / 'sdp_best_e????.pt'}")
 print(f"  Training log   : {run_dir / 'train_log.jsonl'}")
 print()
 print("  To generate embeddings with the trained student, run:")

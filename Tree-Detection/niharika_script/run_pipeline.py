@@ -91,16 +91,18 @@ BATCH        = 8        # patches per GPU call
 MAX_DET      = 3000     # max detections per patch
 AUGMENT      = False
 HALF         = True     # FP16 (faster on GPU); auto-disabled on CPU
-DEVICE       = None     # None = auto (GPU 0 if available, else CPU)
+DEVICE       = 0        # GPU 0
 
 # =============================================================================
 
 
 def run_training() -> str:
     """Train YOLO and return the path to the best weights."""
+    device_info = f"GPU {DEVICE}" if isinstance(DEVICE, int) else ("CPU" if DEVICE == "cpu" else ("GPU" if torch.cuda.is_available() else "CPU"))
     print("=" * 65)
     print("Starting Training...")
     print(f"  starting weights : {TRAIN_WEIGHTS}")
+    print(f"  device           : {device_info}")
     print("=" * 65)
     model = YOLO(TRAIN_WEIGHTS)
     result = model.train(
@@ -322,9 +324,11 @@ def main():
     with rasterio.open(tif_paths[0]) as src:
         ref_crs = src.crs
 
+    device_info = f"GPU {DEVICE}" if isinstance(DEVICE, int) else ("CPU" if DEVICE == "cpu" else ("GPU" if torch.cuda.is_available() else "CPU"))
     print("=" * 65)
     print("Tree Detection — Multi-Tile GeoTIFF Inference")
     print(f"  model      : {WEIGHTS}")
+    print(f"  device     : {device_info}")
     print(f"  input dir  : {RGB_DIR}")
     print(f"  tiles found: {len(tif_paths)}")
     for p in tif_paths:

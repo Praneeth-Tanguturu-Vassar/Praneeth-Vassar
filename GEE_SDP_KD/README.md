@@ -12,38 +12,58 @@ using **Knowledge Distillation (Teacher–Student Learning)**.
 ## Directory Structure
 
 ```
-Praneeth-Vassar/
+GEE_SDP_KD/
 │
-├── README.md                   ← This file
-├── ARCHITECTURE.md             ← Architecture diagrams and technical details
-├── requirements.txt            ← Python dependencies
+├── README.md                        ← This file
+├── ARCHITECTURE.md                  ← Architecture diagrams and technical details
+├── configs/
+│   └── kd_sdp.yaml                  ← All hyperparameters and paths (edit this first)
 │
-├── vge/                        ← VGE-2 architecture (copied from Rajesh's code)
-│   ├── __init__.py
-│   ├── constants.py            ← BAND_GROUPS, BAND_MEAN, BAND_STD, normalize()
-│   ├── model.py                ← Encoder, Decoder, Backbone (DO NOT EDIT)
-│   └── losses.py               ← anchor_loss, cosine_distillation_loss, etc.
+├── vge/                             ← VGE-2 architecture (DO NOT EDIT)
+│   ├── constants.py                 ← BAND_GROUPS, BAND_MEAN, BAND_STD, normalize()
+│   ├── model.py                     ← Encoder, Decoder, Backbone
+│   └── losses.py                    ← anchor_loss, cosine_distillation_loss, etc.
 │
 ├── data/
-│   ├── __init__.py
-│   ├── pixel_store.py          ← SDPPixelDataset: loads NPZ shards for training
-│   └── tile_decoder.py         ← TileDecoder: converts SDP int16 tiles to model inputs
+│   ├── pixel_store.py               ← SDPPixelDataset: loads NPZ shards for training
+│   └── __init__.py
 │
-├── teacher_model.py            ← Frozen teacher: loads checkpoint, freezes weights
-├── student_model.py            ← Trainable student: same arch, initialized from teacher
-├── kd_loss.py                  ← KDLoss: cosine / MSE / combined distillation losses
+├── data_prep/                       ← All data preparation code
+│   ├── prepare_sdp_geotiff.py       ← MAIN: raw GeoTIFF → NPZ shards (use this)
+│   ├── prepare_sdp_data.py          ← LEGACY: pre-processed int16 .npy → NPZ shards
+│   │
+│   ├── apis/                        ← Shared climate / terrain downloaders
+│   │   ├── era5.py                  ← Era5Land: monthly TP + T2M from Open-Meteo
+│   │   └── srtm.py                  ← Terrain: elevation + slope from AWS Terrarium
+│   │
+│   ├── gee/                         ← Re-export stub (points to root gee/)
+│   │   └── __init__.py
+│   │
+│   └── sdp/                         ← SDP GeoTIFF readers and dekad compositors
+│       ├── file_io.py               ← read_to_grid, rasterio dataset cache
+│       ├── s2_reader.py             ← scan_s2_dir, s2_dekad_composite (SCL masking)
+│       ├── s1_reader.py             ← scan_s1_dir, s1_dekad_composite (boxcar filter)
+│       └── tile_decoder.py          ← TileDecoder, plan_slots (legacy int16 tiles)
 │
-├── kd_train.py                 ← MAIN TRAINING SCRIPT
-├── kd_infer.py                 ← Generate embeddings with trained student
-├── prepare_sdp_data.py         ← Convert SDP tiles → NPZ training shards
+├── gee/                             ← GEE extraction (teacher-side data)
+│   ├── composites.py                ← plan_slots, dekad compositing helpers
+│   ├── extract.py                   ← ExtractConfig, extract functions
+│   └── regions.py                   ← district tile planning
 │
-├── configs/
-│   └── kd_sdp.yaml             ← All hyperparameters and paths (edit this first)
+├── teacher_model.py                 ← Frozen teacher: loads checkpoint, freezes weights
+├── student_model.py                 ← Trainable student: same arch, init from teacher
+├── kd_loss.py                       ← KDLoss: cosine / MSE / combined distillation
 │
-├── weights/                    ← Place your teacher checkpoint here
-│   └── base_weights.pt         ← (you provide this — not in git)
+├── kd_train.py                      ← MAIN TRAINING SCRIPT
+├── kd_infer.py                      ← Generate embeddings with trained student
+├── gee_extract.py                   ← GEE teacher-side data extraction CLI
+├── check_nodata.py                  ← Check NPZ shards for -9999 contamination
+├── dry_run.py                       ← Dry-run smoke test
 │
-└── runs/                       ← Training outputs (created automatically)
+├── weights/                         ← Place teacher checkpoint here
+│   └── base_weights.pt              ← (not in git — you provide this)
+│
+└── runs/                            ← Training outputs (created automatically)
     └── kd_sdp_run1/
         ├── config.yaml
         ├── train_log.jsonl
@@ -59,6 +79,7 @@ Praneeth-Vassar/
 
 ```bash
 pip install -r requirements.txt
+earthengine authenticate    # only needed for GEE teacher-side extraction
 ```
 
 ---
@@ -71,40 +92,87 @@ Place the GEE-trained VGE-2 checkpoint in the `weights/` folder:
 cp /path/to/best_weights_epoch_508.pt weights/base_weights.pt
 ```
 
-The file can be named anything — just update `paths.teacher_checkpoint`
-in `configs/kd_sdp.yaml`.
+Update `paths.teacher_checkpoint` in `configs/kd_sdp.yaml` if you use a different name.
 
 ---
 
 ## Step 2: Edit the Config
 
-Open `configs/kd_sdp.yaml` and set:
+Open `configs/kd_sdp.yaml` and set the three sections that require edits:
 
 ```yaml
 paths:
   teacher_checkpoint: "weights/base_weights.pt"   # ← your checkpoint
-  sdp_data_dir:       "data/sdp_shards"            # ← your SDP data
+  sdp_data_dir:       "data/sdp_shards"            # ← must match sdp.out_dir
   run_dir:            "runs/kd_sdp_run1"
+
+cache:
+  dir: "data/shared_cache"   # ERA5 + SRTM shared cache (auto-created)
+
+sdp:
+  s2_root: "/local/path/to/SENTINEL2/MSI/L2/L2"   # ← EDIT THIS
+  s1_root: "/local/path/to/SENTINEL1/GRD"          # ← EDIT THIS
+  out_dir: "data/sdp_shards"
+  sub_tile_px: 256
+  district: "andhra_pradesh"
 ```
 
-All other settings have sensible defaults.
+Expected GeoTIFF directory layouts:
+
+```
+S2: {s2_root}/{year}/{month:02d}/{day:02d}/{granule}/B02.tif, B03.tif, ...SCL.tif
+S1: {s1_root}/{year}/{month:02d}/{day:02d}/{granule}/VV.tif, VH.tif
+```
 
 ---
 
 ## Step 3: Prepare SDP Training Data
 
-If you have SDP satellite tiles as int16 raster `.npy` files, convert
-them to NPZ training shards:
+### Primary path — raw GeoTIFFs from local disk (recommended)
 
 ```bash
-python prepare_sdp_data.py \
+python data_prep/prepare_sdp_geotiff.py \
+    --config configs/kd_sdp.yaml \
+    --dry-run          # check file counts first
+```
+
+```bash
+python data_prep/prepare_sdp_geotiff.py \
+    --config configs/kd_sdp.yaml \
+    --limit  10        # process only 10 sub-tiles (smoke test)
+```
+
+```bash
+python data_prep/prepare_sdp_geotiff.py \
+    --config configs/kd_sdp.yaml   # full run
+```
+
+**What it does**: Reads S2 + S1 GeoTIFFs from local disk, downloads ERA5 (Open-Meteo)
+and SRTM (AWS Terrarium) using a shared cache, composites per dekad slot,
+and writes one NPZ shard per sub-tile.
+
+**ERA5 and SRTM** are fetched automatically and cached under `data/shared_cache/`.
+They are **not** read from S3 or SDP — they come from public APIs. The same cache
+is reused by the GEE teacher pipeline to eliminate ERA5/SRTM domain gap.
+
+### Legacy path — pre-processed int16 `.npy` tiles
+
+Only use this if you already have SDP tiles in Rajesh's `(H×W, n_bands) int16 .npy`
+format from an older pipeline run:
+
+```bash
+python data_prep/prepare_sdp_data.py \
     --tiles-dir  /path/to/sdp/int16_tiles/ \
     --latlon-dir /path/to/latlon_arrays/   \
     --out-dir    data/sdp_shards/           \
     --year 2023 --month 6 --nmonths 6
 ```
 
-**Expected NPZ shard format** (also accepted directly if you already have shards):
+---
+
+## Expected NPZ Shard Format
+
+Both preparation scripts produce shards with these keys:
 
 ```
 x          (N, T, 17)   float32   RAW physical values (not normalized)
@@ -115,9 +183,8 @@ crop_year              int
 district   (optional)  str
 ```
 
-> **Note on lat/lon**: edit the `# TODO` section in `prepare_sdp_data.py`
-> to load real pixel coordinates from your tile metadata. The model uses
-> lat/lon for its Cartesian location encoding.
+`SDPPixelDataset` reads these shards and applies `normalize()` before passing
+them to the model. Never pre-normalize the NPZ files.
 
 ---
 
@@ -164,9 +231,9 @@ EPOCH 0000 / 0049  |  best_loss=inf  lr=1.00e-06
 
 > **Why is the initial cos_sim so high (≈ 0.9999)?**
 > Because the student is initialized with teacher weights. As training
-> progresses, the student will depart slightly from the teacher's
-> GEE-distribution embedding space and re-converge to match the
-> SDP-distribution inputs — this is the domain adaptation.
+> progresses, the student adapts to the SDP input distribution (SCL masking
+> vs GEE Cloud Score+, different compositing) while keeping embedding
+> directions aligned with the teacher.
 
 ---
 
@@ -179,17 +246,9 @@ python kd_infer.py \
     --npz-dir  data/sdp_shards/ \
     --out-dir  runs/kd_sdp_run1/embeddings/ \
     --normalize-emb
-
-# From raw SDP raster tiles:
-python kd_infer.py \
-    --student      runs/kd_sdp_run1/checkpoints/best.pt \
-    --tiles-dir    /path/to/sdp/tiles/ \
-    --slots-year   2023 --slots-month 6 --slots-nmonths 6 \
-    --out-dir      runs/kd_sdp_run1/embeddings/ \
-    --normalize-emb
 ```
 
-Output files:
+Output:
 ```
 runs/kd_sdp_run1/embeddings/<shard_name>_emb.npz
   emb    (N, 128)  float32   embeddings
@@ -206,6 +265,26 @@ ll  = d["latlon"]  # (N, 2)   float32
 
 ---
 
+## Step 6: Extract Teacher-Side Data from GEE (optional)
+
+To generate GEE shards for evaluation or comparison:
+
+```bash
+# Plan only — see what tiles would be extracted
+python gee_extract.py --config configs/kd_sdp.yaml --plan-only
+
+# Full extraction
+python gee_extract.py --config configs/kd_sdp.yaml
+
+# Debug: extract one tile, print diagnostics
+python gee_extract.py --config configs/kd_sdp.yaml --debug-one
+```
+
+Edit `gee.project` in the config to your org GEE project
+(do NOT use `ee-rajeshkatta` — personal account).
+
+---
+
 ## Understanding the Cold-Start Situation
 
 When the student is initialized with teacher weights (`student.init: "teacher"`):
@@ -218,8 +297,8 @@ When the student is initialized with teacher weights (`student.init: "teacher"`)
 | Convergence | cos_sim → 1.0 on SDP data = student successfully maps SDP inputs to the same embedding space the teacher uses for GEE inputs |
 
 If you observe `loss = 0.000000` and gradients are always 0, your SDP
-and GEE preprocessing are producing identical pixel values. In that case,
-switch to `student.init: "random"` in the config.
+and GEE preprocessing are producing identical pixel values. Switch to
+`student.init: "random"` in the config.
 
 ---
 
@@ -227,9 +306,13 @@ switch to `student.init: "random"` in the config.
 
 | File | What to edit |
 |------|-------------|
-| `configs/kd_sdp.yaml` | Paths, hyperparameters (always) |
-| `prepare_sdp_data.py` | lat/lon loading (Section 5), tile format (Section 6) |
-| `kd_infer.py` | lat/lon loading for tile mode (Section 6) |
+| `configs/kd_sdp.yaml` | Paths, hyperparameters, S2/S1 roots (always start here) |
+| `data_prep/prepare_sdp_geotiff.py` | Sub-tile logic, band assembly (Section 8) |
+| `data_prep/sdp/s2_reader.py` | S2 directory layout, SCL masking rules |
+| `data_prep/sdp/s1_reader.py` | S1 directory layout, boxcar parameters |
+| `data_prep/apis/era5.py` | ERA5 API endpoint, batch size |
+| `data_prep/apis/srtm.py` | Terrarium zoom level, slope computation |
+| `kd_infer.py` | Embedding generation post-processing |
 | `vge/constants.py` | **DO NOT EDIT** — breaks teacher checkpoint |
 | `vge/model.py` | **DO NOT EDIT** — breaks teacher checkpoint |
 
@@ -240,6 +323,6 @@ switch to `student.init: "random"` in the config.
 See [ARCHITECTURE.md](ARCHITECTURE.md) for:
 - Full VGE-2 Encoder diagram
 - 17-band layout table
-- KD pipeline data flow diagram
+- KD pipeline data flow diagram (teacher + student sides)
 - Checkpoint format specification
 - File dependency graph

@@ -66,13 +66,7 @@ def close_all():
 # ---------------------------------------------------------------------------
 
 def read_to_grid(
-    path: str,
-    dst_transform: Affine,
-    shape: Tuple[int, int],
-    resampling: Resampling,
-    src_nodata: float = 0,
-    band: int = 1,
-) -> Optional[np.ndarray]:
+    path: str, dst_transform: Affine, shape: Tuple[int, int], resampling: Resampling, src_nodata: float = 0, band: int = 1, ) -> Optional[np.ndarray]:
     """
     Read one band of a raster file and reproject it onto an EPSG:4326 output grid.
 
@@ -111,6 +105,10 @@ def read_to_grid(
                 l - 2 * px, b - 2 * px, r + 2 * px, t + 2 * px,
                 transform=src.transform,
             )
+            import math as _math
+            if any(not _math.isfinite(v) for v in
+                   [win.col_off, win.row_off, win.width, win.height]):
+                return None
             win  = win.round_offsets().round_lengths()
             full = rasterio.windows.Window(0, 0, src.width, src.height)
             try:
