@@ -338,6 +338,30 @@ terrain = Terrain(str(srtm_cache))
 print(f"  ERA5 cache  : {era5_cache}")
 print(f"  SRTM cache  : {srtm_cache}")
 print(f"  Output dir  : {out_dir}")
+
+# --- ERA5 sanity check: one point, one month ---
+# If NaN here → API is broken/unavailable; ERA5 bands will be NaN in all shards.
+print("  ERA5 sanity check ...", flush=True)
+_e5_lat = np.array([15.3], np.float32)
+_e5_lon = np.array([78.5], np.float32)
+_e5_test = era5.grid(_e5_lat, _e5_lon, 2025, 11)
+if np.isfinite(_e5_test).all():
+    print(f"  ERA5 ✓  Nov-2025 Nandyal:  TP={_e5_test[0,0]*1000:.1f}mm  T2M={_e5_test[1,0]-273.15:.1f}°C")
+else:
+    print("  ERA5 ✗  API returned NaN — climate bands will be NaN in all shards.")
+    print("          Check network/Open-Meteo API.  Continuing anyway.")
+
+# --- Pre-warm ERA5 cache for all required months (avoids slow first tiles) ---
+# Downloads all 12 months upfront in the main thread so worker threads hit the disk cache.
+print(f"  Pre-warming ERA5 cache for {n_months} months ...", flush=True)
+_t_warm = time.time()
+for _yr_m in slots:
+    try:
+        era5.grid(_e5_lat, _e5_lon, _yr_m["year"], _yr_m["month"])
+    except Exception:
+        pass   # API error already handled inside grid()
+print(f"  ERA5 pre-warm done in {time.time()-_t_warm:.1f}s")
+
 print("SECTION 7: ✓ API cache ready\n")
 
 
@@ -349,7 +373,8 @@ print("SECTION 8: PROCESSING TILES → NPZ SHARDS")
 print("=" * 70)
 
 import threading as _threading
-from concurrent.futures import ThreadPoolExecutor as _TPE, as_completed as _ac
+import concurrent.futures as _cff
+from concurrent.futures import ThreadPoolExecutor as _TPE
 
 _print_lock = _threading.Lock()
 
@@ -569,37 +594,46 @@ if args.workers <= 1:
     else:
         print(f"  Exhausted all {len(TilePlan)} tiles. Good shards: {n_ok+n_skip}/{MAX_SHARDS}")
 else:
-    # Parallel path — ThreadPoolExecutor.
-    # Submit tiles in batches; stop submitting once MAX_SHARDS good tiles are collected.
+    # Parallel path — ThreadPoolExecutor with adaptive submission.
+    # Uses concurrent.futures.wait (not as_completed) so we can add new futures
+    # to the pending set while the loop is running. as_completed() takes a
+    # snapshot at creation time and misses futures added afterward — causing
+    # the loop to exit after the initial batch (the original bug: 16 tiles only).
     _safe_print(f"  Parallel mode: {args.workers} workers\n")
-    _submitted = 0
-    futures = {}
     with _TPE(max_workers=args.workers) as pool:
-        # Pre-fill the pool with 4× workers tasks to keep it busy
-        _batch = min(len(TilePlan), args.workers * 4)
-        for i in range(_batch):
-            futures[pool.submit(_process_one_tile, i, TilePlan[i])] = i
-        _submitted = _batch
+        _submitted = 0
+        _pending   = set()
 
-        for fut in _ac(futures):
-            try:
-                status = fut.result()
-            except Exception as exc:
-                tile_i = futures[fut]
-                _safe_print(f"  [ERROR] tile {tile_i}: {exc}")
-                status = "empty"
-            if status in ("ok", "dry"):
-                n_ok += 1
-            elif status == "skip":
-                n_skip += 1
-            elif status == "empty":
-                n_empty += 1
+        # Seed the pool: 2× workers so all threads start immediately
+        _seed_n = min(len(TilePlan), args.workers * 2)
+        for i in range(_seed_n):
+            _pending.add(pool.submit(_process_one_tile, i, TilePlan[i]))
+            _submitted += 1
 
-            n_good = n_ok + n_skip
-            if n_good < MAX_SHARDS and _submitted < len(TilePlan):
-                # Submit next tile
-                futures[pool.submit(_process_one_tile, _submitted, TilePlan[_submitted])] = _submitted
-                _submitted += 1
+        while _pending:
+            _done, _pending = _cff.wait(_pending, return_when=_cff.FIRST_COMPLETED)
+            for fut in _done:
+                try:
+                    status = fut.result()
+                except Exception as exc:
+                    _safe_print(f"  [ERROR] tile: {exc}")
+                    status = "empty"
+                if status in ("ok", "dry"):
+                    n_ok += 1
+                elif status == "skip":
+                    n_skip += 1
+                elif status == "empty":
+                    n_empty += 1
+
+                # Submit next tile only if we still need more good shards
+                n_good = n_ok + n_skip
+                if n_good < MAX_SHARDS and _submitted < len(TilePlan):
+                    _pending.add(pool.submit(_process_one_tile, _submitted, TilePlan[_submitted]))
+                    _submitted += 1
+
+            if n_ok + n_skip >= MAX_SHARDS:
+                _safe_print(f"  Reached {MAX_SHARDS} good shards — stopping.")
+                break
     close_all()
 
 print()

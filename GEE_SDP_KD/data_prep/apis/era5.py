@@ -146,6 +146,10 @@ class Era5Land:
 
             for (i, j), pl in zip(chunk, payload):
                 d = pl.get("daily", {})
+                # Debug: print API response keys so we can spot variable-name changes
+                if not d:
+                    print(f"    [ERA5] WARNING: empty 'daily' in response for node ({i},{j}) {y}-{m:02d}. "
+                          f"Response keys: {list(pl.keys())}")
                 pr = np.array(
                     [np.nan if v is None else v for v in d.get("precipitation_sum", [])],
                     np.float64,
@@ -155,6 +159,10 @@ class Era5Land:
                     np.float64,
                 )
                 n = int(np.isfinite(pr).sum())
+                if n == 0:
+                    _keys = list(d.keys())
+                    print(f"    [ERA5] WARNING: precipitation_sum missing/empty for node ({i},{j}) "
+                          f"{y}-{m:02d}. Available daily keys: {_keys}")
                 # Monthly total precip (m); scale partial month same as GEE daily fallback
                 tp = float(np.nansum(pr) / 1000.0 * last_day / n) if n else float("nan")
                 # Monthly mean temperature in Kelvin
