@@ -86,7 +86,8 @@ def _boa_offset(prod_key: str, date_str: str, b2: np.ndarray, clear_mask: np.nda
     off = 1000 if p1 > 1000 else 0
     with _OFFSET_LOCK:
         _OFFSET_DECISION[prod_key] = off
-    print(f"    [S2] {prod_key}: 1st-percentile clear B2 = {p1:.0f} → BOA offset {off}")
+    if off:   # only log when +1000 offset is actually detected (baseline ≥ 04.00)
+        print(f"    [S2] {prod_key}: BOA +1000 offset detected (B2 p1={p1:.0f})")
     return off
 
 
