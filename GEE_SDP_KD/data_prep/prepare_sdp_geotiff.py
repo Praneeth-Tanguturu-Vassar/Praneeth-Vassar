@@ -73,7 +73,10 @@ except ImportError:
 
 try:
     import rasterio
+    from rasterio.crs import CRS as _CRS
     from rasterio.transform import Affine
+    from rasterio.transform import from_bounds as _tf_from_bounds
+    from rasterio.warp import transform_bounds as _transform_bounds
     print(f"  [OK] rasterio {rasterio.__version__}")
 except ImportError:
     raise ImportError("rasterio not found. Run: pip install rasterio")
@@ -106,12 +109,17 @@ ap.add_argument("--reprocess", action="store_true", help="Overwrite already-fini
 ap.add_argument("--s2-root",   default=None,        help="Override sdp.s2_root from config")
 ap.add_argument("--s1-root",   default=None,        help="Override sdp.s1_root from config")
 ap.add_argument("--out-dir",   default=None,        help="Override sdp.out_dir from config")
+ap.add_argument("--workers",   type=int, default=1,
+                help="Parallel tile-processing workers (default: 1). "
+                     "Values > 1 use ThreadPoolExecutor; each worker "
+                     "gets its own ERA5/SRTM connection.")
 args = ap.parse_args()
 
 print(f"  Config    : {args.config}")
 print(f"  Dry-run   : {args.dry_run}")
 print(f"  Limit     : {args.limit or 'all'}")
 print(f"  Reprocess : {args.reprocess}")
+print(f"  Workers   : {args.workers}")
 print("SECTION 2: ✓ Arguments parsed\n")
 
 
@@ -257,8 +265,7 @@ for granule_key, ref_path in sorted(granule_refs.items()):
         with rasterio.open(ref_path) as ds:
             full_tf = ds.transform
             full_H, full_W = ds.height, ds.width
-            # Ensure CRS is EPSG:4326 (SDP stores in geographic coords typically)
-            # If not, we still use the native transform; reprojection happens inside read_to_grid
+            src_crs = ds.crs or _CRS.from_epsg(4326)
     except Exception as e:
         print(f"  [WARNING] Cannot open reference raster for {granule_key}: {e}")
         continue
@@ -281,14 +288,19 @@ for granule_key, ref_path in sorted(granule_refs.items()):
                 row_off=row_off, col_off=col_off,
                 H=H_blk, W=W_blk,
                 transform=blk_tf,
+                crs=src_crs,
             ))
+
+MAX_SHARDS       = 120    # total sub-tiles to write (hardcoded)
+PIXELS_PER_SHARD = 1024  # pixels randomly sampled per shard (hardcoded)
 
 n_tiles = len(TilePlan)
 print(f"  Sub-tile size       : {sub_tile_px} × {sub_tile_px} px")
 print(f"  Total sub-tiles     : {n_tiles}")
-if args.limit:
-    TilePlan = TilePlan[:args.limit]
-    print(f"  Limited to first    : {len(TilePlan)} tiles (--limit {args.limit})")
+TilePlan = TilePlan[:MAX_SHARDS]
+print(f"  Capped to           : {len(TilePlan)} shards  (MAX_SHARDS={MAX_SHARDS})")
+print(f"  Pixels per shard    : {PIXELS_PER_SHARD}  (random sample from {sub_tile_px*sub_tile_px:,} px/block)")
+print(f"  Total training px   : {len(TilePlan) * PIXELS_PER_SHARD:,}")
 print("SECTION 6: ✓ Tile plan ready\n")
 
 
@@ -319,6 +331,30 @@ print("=" * 70)
 print("SECTION 8: PROCESSING TILES → NPZ SHARDS")
 print("=" * 70)
 
+import threading as _threading
+from concurrent.futures import ThreadPoolExecutor as _TPE, as_completed as _ac
+
+_print_lock = _threading.Lock()
+
+def _safe_print(*a, **kw):
+    with _print_lock:
+        print(*a, **kw)
+
+# Thread-local ERA5 / Terrain — each worker thread gets its own instance so
+# the internal HTTP session and disk-cache state cannot be corrupted across threads.
+_tl = _threading.local()
+
+def _get_era5():
+    if not hasattr(_tl, "era5"):
+        _tl.era5 = Era5Land(str(era5_cache))
+    return _tl.era5
+
+def _get_terrain():
+    if not hasattr(_tl, "terrain"):
+        _tl.terrain = Terrain(str(srtm_cache))
+    return _tl.terrain
+
+
 # --- Helper: fractional month-of-year ---
 def _month_frac(d: dt.date) -> float:
     last = calendar.monthrange(d.year, d.month)[1]
@@ -339,135 +375,138 @@ def _pixel_latlon(blk_tf: Affine, H: int, W: int) -> tuple:
     return lat, lon
 
 
-n_ok, n_skip, n_empty = 0, 0, 0
-t_start_all = time.time()
+_total_tiles = len(TilePlan)
 
-for tile_num, tile in enumerate(TilePlan):
-    tile_id    = tile["tile_id"]
-    H, W       = tile["H"], tile["W"]
-    blk_tf     = tile["transform"]
-    N          = H * W
 
-    # -- Determine crop year for this tile (use the year we have S2 data for)
-    # For now use the first configured crop year; refine if multi-year support needed.
-    year = crop_years[0]
+def _process_one_tile(tile_num: int, tile: dict) -> str:
+    """
+    Process one sub-tile and write an NPZ shard.
+    Returns: "skip" | "ok" | "dry"
+    Thread-safe: uses thread-local ERA5/Terrain and _safe_print for output.
+    """
+    tile_id = tile["tile_id"]
+    H, W    = tile["H"], tile["W"]
+    blk_tf  = tile["transform"]
+    src_crs = tile["crs"]
+    N       = H * W
+    verbose = (tile_num < 5 or tile_num % 10 == 0)
 
-    # Remap slot dates to this crop year (plan_slots used _ref_year)
-    if year != _ref_year:
-        slots_yr = plan_slots(year, start_month, n_months, passes=3)
+    # Build WGS84 affine — ERA5/SRTM expect lat/lon degrees; blk_tf may be UTM metres.
+    _wgs84 = _CRS.from_epsg(4326)
+    if src_crs.to_epsg() != 4326:
+        _x0 = blk_tf.c
+        _y1 = blk_tf.f
+        _x1 = _x0 + W * blk_tf.a
+        _y0 = _y1 + H * blk_tf.e
+        _west, _south, _east, _north = _transform_bounds(src_crs, _wgs84, _x0, _y0, _x1, _y1)
+        wgs84_tf = _tf_from_bounds(_west, _south, _east, _north, W, H)
     else:
-        slots_yr = slots
+        wgs84_tf = blk_tf
 
-    # Output path
+    year     = crop_years[0]
+    slots_yr = plan_slots(year, start_month, n_months, passes=3) if year != _ref_year else slots
+
     out_path = out_dir / f"{tile_id}.npz"
     if out_path.exists() and not args.reprocess:
-        n_skip += 1
-        if tile_num < 5 or tile_num % 50 == 0:
-            print(f"  [{tile_num+1}/{len(TilePlan)}] [SKIP] {tile_id}")
-        continue
+        if verbose:
+            _safe_print(f"  [{tile_num+1}/{_total_tiles}] [SKIP] {tile_id}")
+        return "skip"
 
     t0 = time.time()
-    if tile_num % 10 == 0 or tile_num < 5:
-        print(f"\n  [{tile_num+1}/{len(TilePlan)}] Processing: {tile_id}")
-        print(f"    Shape: {H}×{W}  N={N:,}  T={T}")
+    if verbose:
+        _safe_print(f"\n  [{tile_num+1}/{_total_tiles}] Processing: {tile_id}")
+        _safe_print(f"    Shape: {H}×{W}  N={N:,}  T={T}")
 
-    # --- Arrays ---
     x      = np.full((N, T, 17), np.nan, np.float32)
     dw     = np.full((N, T),     9,      np.uint8)
     months = np.zeros((N, T),            np.float32)
 
-    # --- Pixel centres ---
-    lat, lon = _pixel_latlon(blk_tf, H, W)
+    lat, lon = _pixel_latlon(wgs84_tf, H, W)
 
-    # --- SRTM (static — same for all timesteps) ---
-    if tile_num % 10 == 0 or tile_num < 5:
-        print(f"    Fetching SRTM ...")
+    # SRTM (static — same value broadcast to all timesteps)
+    if verbose:
+        _safe_print(f"    Fetching SRTM ...")
     try:
-        elev_slope = terrain.grid(blk_tf, (H, W))   # (2, H, W)
-        x[:, :, 14] = elev_slope[0].ravel()[:, None]   # broadcast to all T
+        elev_slope = _get_terrain().grid(wgs84_tf, (H, W))   # (2, H, W)
+        x[:, :, 14] = elev_slope[0].ravel()[:, None]
         x[:, :, 15] = elev_slope[1].ravel()[:, None]
     except Exception as e:
-        print(f"    [WARNING] SRTM failed for {tile_id}: {e} — terrain bands NaN")
+        _safe_print(f"    [WARNING] SRTM failed for {tile_id}: {e} — terrain bands NaN")
 
-    # --- Per-dekad slot processing ---
     p0 = dt.date.fromisoformat(slots_yr[0]["start"])
-
-    era5_cache_tile = {}   # (year, month) → (2, N) float32
+    era5_cache_tile = {}   # (year, month) → (2, N) float32  — per-tile cache
 
     for t, slot in enumerate(slots_yr):
-        slot_start = slot["start"]
-        slot_end   = slot["end"]
-        y_slot     = slot["year"]
-        m_slot     = slot["month"]
-        mid_date   = dt.date.fromisoformat(slot["date"])
+        y_slot   = slot["year"]
+        m_slot   = slot["month"]
+        mid_date = dt.date.fromisoformat(slot["date"])
 
-        # Base month fraction for this slot
-        base_mf = _month_frac(mid_date)
-        months[:, t] = base_mf
+        months[:, t] = _month_frac(mid_date)
 
-        # ---- S2 composite ----
+        # S2 composite
         s2_bands_arr, doy_arr = s2_dekad_composite(s2_idx, slot, blk_tf, (H, W), p0)
-        # s2_bands_arr: (10, H, W) float32  doy_arr: (H, W) int16
-        s2_flat = s2_bands_arr.reshape(10, N).T   # (N, 10)
-        x[:, t, 2:12] = s2_flat
+        x[:, t, 2:12] = s2_bands_arr.reshape(10, N).T
 
-        # Refine months from actual DOY where S2 was observed
+        # Refine month fraction from actual observed DOY
         INT16_MISSING = -32768
         doy_flat = doy_arr.ravel()
-        ok_doy = (doy_flat != INT16_MISSING)
+        ok_doy   = (doy_flat != INT16_MISSING)
         if ok_doy.any():
             actual_dates = np.array(
                 [p0 + dt.timedelta(days=int(d)) for d in doy_flat[ok_doy]])
             months[ok_doy, t] = np.array(
                 [_month_frac(d) for d in actual_dates], np.float32)
 
-        # DW: placeholder (9 = missing); real DW would need GEE
-        # dw[:, t] stays 9 (set at initialization)
-
-        # ---- S1 composite ----
+        # S1 composite
         s1_vvvh = s1_dekad_composite(s1_idx, slot, blk_tf, (H, W))   # (2, H, W)
         x[:, t, 0] = s1_vvvh[0].ravel()
         x[:, t, 1] = s1_vvvh[1].ravel()
 
-        # ---- ERA5 (monthly — cache per (year, month)) ----
+        # ERA5 (monthly — cache inside this tile to avoid redundant fetches)
         era5_key = (y_slot, m_slot)
         if era5_key not in era5_cache_tile:
             try:
-                e5 = era5.grid(lat, lon, y_slot, m_slot)   # (2, N)
+                e5 = _get_era5().grid(lat, lon, y_slot, m_slot)   # (2, N)
                 era5_cache_tile[era5_key] = e5
             except Exception as e:
-                print(f"    [WARNING] ERA5 {era5_key}: {e} — climate bands NaN this month")
+                _safe_print(
+                    f"    [WARNING] ERA5 {era5_key}: {e} — climate bands NaN this month")
                 era5_cache_tile[era5_key] = np.full((2, N), np.nan, np.float32)
         e5 = era5_cache_tile[era5_key]
-        x[:, t, 12] = e5[0]   # TP
-        x[:, t, 13] = e5[1]   # T2M
+        x[:, t, 12] = e5[0]   # TP (total precipitation)
+        x[:, t, 13] = e5[1]   # T2M (2 m air temperature)
 
-    # --- NDVI = (B8 - B4) / (B8 + B4) clipped to [-1, 1] (band index 16) ---
-    b8   = x[:, :, 8]   # B8 (NIR)
-    b4   = x[:, :, 4]   # B4 (Red)
+    # NDVI = (B8 − B4) / (B8 + B4), clipped to [−1, 1]
+    b8    = x[:, :, 8]
+    b4    = x[:, :, 4]
     denom = np.where((b8 + b4) == 0, 1e-6, b8 + b4)
     with np.errstate(invalid="ignore"):
         x[:, :, 16] = np.clip((b8 - b4) / denom, -1.0, 1.0)
     x[:, :, 16][np.isnan(b8) | np.isnan(b4)] = np.nan
 
-    # --- Mark completely empty pixels (no S2 at any timestep) ---
     s2_missing = np.isnan(x[:, :, 2:12]).all(-1).all(-1)   # (N,) bool
     n_empty_px = int(s2_missing.sum())
+    latlon     = np.stack([lat, lon], axis=1)   # (N, 2)
 
-    # --- latlon array ---
-    latlon = np.stack([lat, lon], axis=1)   # (N, 2)
+    # --- Random pixel sampling (matches Rajesh's sparse-pixel-per-tile approach) ---
+    if N > PIXELS_PER_SHARD:
+        _rng = np.random.default_rng(seed=tile_num)   # reproducible per tile
+        idx    = _rng.choice(N, size=PIXELS_PER_SHARD, replace=False)
+        x      = x[idx]
+        dw     = dw[idx]
+        latlon = latlon[idx]
+        months = months[idx]
 
     elapsed = time.time() - t0
-    if tile_num % 10 == 0 or tile_num < 5:
+    if verbose:
         nan_pct = 100.0 * np.isnan(x[:, :, 2:12]).all(-1).mean()
-        print(f"    Done in {elapsed:.1f}s  "
-              f"nan_S2={nan_pct:.1f}%  empty_px={n_empty_px}/{N}")
+        _safe_print(f"    Done in {elapsed:.1f}s  "
+                    f"nan_S2={nan_pct:.1f}%  empty_px={n_empty_px}/{N}  "
+                    f"sampled={len(x)}/{N}")
 
     if args.dry_run:
-        n_ok += 1
-        continue
+        return "dry"
 
-    # --- Save NPZ shard ---
     np.savez_compressed(
         out_path,
         x=x,
@@ -479,9 +518,44 @@ for tile_num, tile in enumerate(TilePlan):
         dates=np.array([s["date"] for s in slots_yr]),
         tile_id=np.array(tile_id),
     )
-    n_ok += 1
+    return "ok"
 
-    # Close rasterio handles after each tile to avoid handle leaks
+
+# --- Dispatch: serial or parallel ---
+n_ok, n_skip, n_empty = 0, 0, 0
+t_start_all = time.time()
+
+if args.workers <= 1:
+    # Serial path — close rasterio handles after each tile to cap open-file count.
+    for tile_num, tile in enumerate(TilePlan):
+        status = _process_one_tile(tile_num, tile)
+        if status in ("ok", "dry"):
+            n_ok += 1
+        elif status == "skip":
+            n_skip += 1
+        close_all()
+else:
+    # Parallel path — ThreadPoolExecutor.
+    # ERA5/SRTM are I/O-bound (HTTP + disk) so threading gives a real speedup.
+    # rasterio reads share _DS_CACHE (protected by _DS_LOCK) and evict at 64 handles.
+    # close_all() is called once at the end to avoid closing another thread's handle.
+    _safe_print(f"  Parallel mode: {args.workers} workers\n")
+    with _TPE(max_workers=args.workers) as pool:
+        futures = {
+            pool.submit(_process_one_tile, i, tile): i
+            for i, tile in enumerate(TilePlan)
+        }
+        for fut in _ac(futures):
+            try:
+                status = fut.result()
+            except Exception as exc:
+                tile_i = futures[fut]
+                _safe_print(f"  [ERROR] tile {tile_i}: {exc}")
+                status = "skip"
+            if status in ("ok", "dry"):
+                n_ok += 1
+            elif status == "skip":
+                n_skip += 1
     close_all()
 
 print()
