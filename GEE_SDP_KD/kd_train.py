@@ -195,12 +195,13 @@ Examples:
 ap.add_argument("--config",     required=True, help="Path to YAML config file")
 ap.add_argument("--resume",     action="store_true", help="Resume from last.pt checkpoint")
 ap.add_argument("--max-shards", type=int, default=None,
-                help="Limit number of NPZ shards loaded (for quick smoke tests)")
+                help="Limit number of NPZ shard pairs loaded (overrides training.max_shards in config; "
+                     "default from config: 150)")
 args = ap.parse_args()
 
 print(f"  Config file : {args.config}")
 print(f"  Resume      : {args.resume}")
-print(f"  Max shards  : {args.max_shards or 'all'}")
+print(f"  Max shards  : {args.max_shards or '(use training.max_shards from config)'}")
 print("SECTION 2: ✓ Arguments parsed\n")
 
 
@@ -241,6 +242,10 @@ NOISE   = C.get("noise_trigger", {"check_epoch": 7,
 
 GEE_DATA_DIR = C.get("gee", {}).get("out_dir", "data/gee_shards")
 
+# CLI --max-shards wins over config training.max_shards (default 150)
+_cfg_max_shards   = TR.get("max_shards", 150)
+max_shards_to_use = args.max_shards if args.max_shards is not None else _cfg_max_shards
+
 print(f"  teacher_checkpoint : {P['teacher_checkpoint']}")
 print(f"  sdp_data_dir       : {P['sdp_data_dir']}")
 print(f"  gee_data_dir       : {GEE_DATA_DIR}")
@@ -253,6 +258,7 @@ print(f"  loss_weights       : mae={LW['mae']} bt={LW['bt']} curve={LW['curve']}
       f"kd={LW['kd_start']}→{LW['kd_end']}")
 print(f"  mask_ratio         : {SSL_CFG['mask_ratio']}")
 print(f"  noise trigger epoch: {NOISE['check_epoch']}")
+print(f"  max_shards (eff.)  : {max_shards_to_use}")
 print("SECTION 3: ✓ Configuration loaded\n")
 
 
@@ -321,7 +327,90 @@ shutil.copy(cfg_path, run_dir / "config.yaml")
 print(f"  Run directory        : {run_dir}")
 print(f"  Checkpoint directory : {ckpt_dir}")
 print(f"  Config backed up to  : {run_dir / 'config.yaml'}")
+
+# Logs directory — lives at <output_root>/logs/ so all runs share one log folder
+import datetime as _dt
+logs_dir = run_dir.parent.parent / "logs"
+logs_dir.mkdir(parents=True, exist_ok=True)
+
+_IST = _dt.timezone(_dt.timedelta(hours=5, minutes=30))
+_now_ist = _dt.datetime.now(_IST)
+_log_fname = f"kd_train_{_now_ist.strftime('%Y-%m-%d_%H-%M-%S')}_IST.log"
+_text_log_path = logs_dir / _log_fname
+_text_log = open(_text_log_path, "w")
+_text_log.write(f"# KD Training Log — {_now_ist.strftime('%Y-%m-%d %H:%M:%S IST')}\n")
+_text_log.write(f"# Config  : {cfg_path}\n")
+_text_log.write(f"# Run dir : {run_dir}\n")
+_text_log.write(f"# Max shards: {max_shards_to_use}\n")
+_text_log.write(f"# {'─'*64}\n\n")
+_text_log.flush()
+
+print(f"  Logs directory       : {logs_dir}")
+print(f"  Epoch log file       : {_text_log_path.name}")
 print("SECTION 6: ✓ Output directories ready\n")
+
+
+# =============================================================================
+# SECTION 6b: DOWNLOAD TEACHER WEIGHTS FROM MLFLOW
+# =============================================================================
+print("="*70)
+print("SECTION 6b: DOWNLOADING TEACHER WEIGHTS FROM MLFLOW")
+print("="*70)
+
+import os as _os
+import glob as _glob
+
+_MLFLOW_TRACKING_URI   = "https://artifacts.vassarlabs.com/api/v4/projects/60/ml/mlflow"
+_MLFLOW_TRACKING_TOKEN = "glpat-9h-ACY6z1BVNdmBINO8NLG86MQp1OmYH.01.0w0fl8wtn"
+_MLFLOW_MODEL_NAME     = "Embeddings"
+_MLFLOW_MODEL_VERSION  = "1.0.1"
+
+_teacher_ckpt_path    = Path(P["teacher_checkpoint"])
+_mlflow_download_dir  = None   # set below; used for cleanup in SECTION 14
+
+try:
+    import mlflow as _mlflow
+
+    # GitLab PAT authentication (username can be any non-empty string)
+    _os.environ["MLFLOW_TRACKING_USERNAME"] = "api"
+    _os.environ["MLFLOW_TRACKING_PASSWORD"] = _MLFLOW_TRACKING_TOKEN
+    _mlflow.set_tracking_uri(_MLFLOW_TRACKING_URI)
+
+    print(f"  MLflow URI     : {_MLFLOW_TRACKING_URI}")
+    print(f"  Model          : {_MLFLOW_MODEL_NAME}  version {_MLFLOW_MODEL_VERSION}")
+    print(f"  Target path    : {_teacher_ckpt_path}")
+
+    _client = _mlflow.tracking.MlflowClient()
+    _mv     = _client.get_model_version(_MLFLOW_MODEL_NAME, _MLFLOW_MODEL_VERSION)
+    print(f"  Artifact source: {_mv.source}")
+
+    _dl_dir = _mlflow.artifacts.download_artifacts(_mv.source)
+    print(f"  Downloaded to  : {_dl_dir}")
+    _mlflow_download_dir = _dl_dir
+
+    # Find .pt file — prefer base_weights / best_weights names
+    _pt_files = sorted(_glob.glob(_os.path.join(_dl_dir, "**", "*.pt"), recursive=True))
+    if not _pt_files:
+        raise FileNotFoundError(f"No .pt file found in MLflow artifacts at {_dl_dir}")
+    _src_pt = _pt_files[0]
+    for _f in _pt_files:
+        if any(k in _os.path.basename(_f) for k in ("base_weights", "best_weights")):
+            _src_pt = _f
+            break
+
+    _teacher_ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(_src_pt, _teacher_ckpt_path)
+    print(f"  Copied {Path(_src_pt).name}  →  {_teacher_ckpt_path}")
+
+except ImportError:
+    raise ImportError("[ERROR] mlflow not found. Run: pip install mlflow")
+except Exception as _e:
+    raise RuntimeError(
+        f"[ERROR] MLflow download failed:\n  {_e}\n"
+        f"  Check MLFLOW_TRACKING_URI, model name/version, and token."
+    )
+
+print("SECTION 6b: ✓ Teacher weights downloaded from MLflow\n")
 
 
 # =============================================================================
@@ -412,24 +501,28 @@ print("="*70)
 dataset = PairedPixelDataset(
     sdp_dir=P["sdp_data_dir"],
     gee_dir=GEE_DATA_DIR,
-    max_shards=args.max_shards,
+    max_shards=max_shards_to_use,
     verbose=True,
 )
 
+_nw = TR.get("num_workers", 0)
+_bs = TR["batch_size"]
+_pm = (DEVICE.type == "cuda")
+
 train_loader = DataLoader(
     dataset,
-    batch_size=TR["batch_size"],
+    batch_size=_bs,
     shuffle=True,
-    num_workers=TR.get("num_workers", 0),
+    num_workers=_nw,
     collate_fn=paired_collate_fn,
-    pin_memory=(DEVICE.type == "cuda"),
-    drop_last=True,    # keep batch size constant
+    pin_memory=_pm,
+    drop_last=True,     # keep batch size constant for Barlow Twins
 )
 
-print(f"  Dataset size  : {len(dataset):,} pixels")
-print(f"  Batch size    : {TR['batch_size']}")
-print(f"  Steps / epoch : {len(train_loader)}")
-print(f"  Num workers   : {TR.get('num_workers', 0)}")
+print(f"  Max shards (config/CLI) : {max_shards_to_use}")
+print(f"  Total paired pixels     : {len(dataset):,}")
+print(f"  Batches / epoch         : {len(train_loader)}")
+print(f"  Batch size              : {_bs}   Num workers: {_nw}")
 print("SECTION 9: ✓ DataLoader ready\n")
 
 
@@ -822,6 +915,23 @@ for epoch in range(start_epoch, TR["epochs"]):
     log_file.write(json.dumps(log_record) + "\n")
     log_file.flush()
 
+    # Per-epoch human-readable text log (IST-timestamped file in logs/)
+    _now_line = _dt.datetime.now(_IST).strftime('%Y-%m-%d %H:%M:%S IST')
+    _line = (f"[{_now_line}] ep={epoch:04d}/{TR['epochs']-1:04d} | "
+             f"loss={epoch_loss:.6f} | cos={epoch_cos_avg:.4f} | "
+             f"mae={float(np.mean(epoch_mae_vals)):.5f} | "
+             f"bt={float(np.mean(epoch_bt_vals)):.5f} | "
+             f"curve={float(np.mean(epoch_cv_vals)):.5f} | "
+             f"kd_w={kd_w:.3f} | lr={optimizer.param_groups[0]['lr']:.2e} | "
+             f"elapsed={elapsed:.1f}s")
+    if is_best:
+        _line += "  ← BEST"
+    if ep_eval is not None:
+        _line += (f" | eff_rank={ep_eval['eff_rank']} "
+                  f"bacc={ep_eval['bacc']} eta2={ep_eval['eta2']}")
+    _text_log.write(_line + "\n")
+    _text_log.flush()
+
     # ----- Checkpoint saving -----
     ckpt_payload = {
         "student":               student.encoder.state_dict(),
@@ -879,6 +989,7 @@ print(f"  Total steps    : {global_step}")
 best_ckpts = sorted(ckpt_dir.glob("sdp_best_e*.pt"))
 print(f"  Best checkpoint: {best_ckpts[-1] if best_ckpts else ckpt_dir / 'sdp_best_e????.pt'}")
 print(f"  Training log   : {run_dir / 'train_log.jsonl'}")
+print(f"  Epoch text log : {_text_log_path}")
 print()
 print("  To generate embeddings with the trained student, run:")
 print(f"  python kd_infer.py --student {ckpt_dir / 'best.pt'} \\")
@@ -886,5 +997,28 @@ print(f"                     --tiles-dir <sdp_tile_dir> \\")
 print(f"                     --out-dir   <output_dir>")
 print("="*70)
 
+_text_log.write(
+    f"\n# Training complete — best_loss={best_loss:.6f} "
+    f"total_epochs={TR['epochs']} total_steps={global_step}\n"
+)
+_text_log.close()
 log_file.close()
+
+# =============================================================================
+# CLEANUP: Remove MLflow downloaded teacher weights
+# =============================================================================
+print("\n" + "="*70)
+print("CLEANUP: REMOVING MLFLOW DOWNLOADED WEIGHTS")
+print("="*70)
+try:
+    if _mlflow_download_dir and Path(_mlflow_download_dir).exists():
+        shutil.rmtree(_mlflow_download_dir, ignore_errors=True)
+        print(f"  Removed MLflow artifact cache : {_mlflow_download_dir}")
+    if _teacher_ckpt_path.exists():
+        _teacher_ckpt_path.unlink()
+        print(f"  Removed teacher checkpoint    : {_teacher_ckpt_path}")
+    print("CLEANUP: ✓ Done\n")
+except Exception as _ce:
+    print(f"  [WARNING] Cleanup failed (non-fatal): {_ce}")
+
 print("\nDone.")
