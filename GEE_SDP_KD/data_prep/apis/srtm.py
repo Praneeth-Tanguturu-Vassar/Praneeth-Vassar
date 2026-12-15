@@ -36,6 +36,8 @@ import time
 from pathlib import Path
 from typing import Optional, Tuple
 
+_TID = threading.get_ident  # unique per-thread; os.getpid() alone is not safe in ThreadPoolExecutor
+
 import numpy as np
 
 # ---------------------------------------------------------------------------
@@ -125,7 +127,7 @@ class Terrain:
             elev = (rgb[..., 0] * 256.0 + rgb[..., 1] + rgb[..., 2] / 256.0 - 32768.0).astype(np.float32)
 
             # Atomic write (safe even with concurrent processes)
-            tmp = p.with_name(p.name + f".{os.getpid()}.tmp")
+            tmp = p.with_name(p.name + f".{os.getpid()}.{_TID()}.tmp")
             with open(tmp, "wb") as fh:
                 np.save(fh, elev)
             os.replace(tmp, p)

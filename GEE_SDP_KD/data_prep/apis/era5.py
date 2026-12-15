@@ -33,6 +33,11 @@ import time
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+# Used to make tmp filenames unique per-thread (os.getpid() alone is not enough
+# because all threads share the same PID — two threads writing the same node
+# would collide on the .{pid}.tmp file name and corrupt each other's writes).
+_TID = threading.get_ident  # called at write time, not import time
+
 import numpy as np
 
 # ---------------------------------------------------------------------------
@@ -173,7 +178,7 @@ class Era5Land:
                 if n == last_day:
                     p = self._path(i, j, y, m)
                     p.parent.mkdir(parents=True, exist_ok=True)
-                    tmp = p.with_name(p.name + f".{os.getpid()}.tmp")
+                    tmp = p.with_name(p.name + f".{os.getpid()}.{_TID()}.tmp")
                     tmp.write_text(json.dumps(val))
                     os.replace(tmp, p)   # atomic rename (also across processes)
 

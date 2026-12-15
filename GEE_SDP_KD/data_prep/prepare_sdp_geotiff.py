@@ -407,19 +407,12 @@ def _safe_print(*a, **kw):
     with _print_lock:
         print(*a, **kw)
 
-# Thread-local ERA5 / Terrain — each worker thread gets its own instance so
-# the internal HTTP session and disk-cache state cannot be corrupted across threads.
-_tl = _threading.local()
-
-def _get_era5():
-    if not hasattr(_tl, "era5"):
-        _tl.era5 = Era5Land(str(era5_cache))
-    return _tl.era5
-
-def _get_terrain():
-    if not hasattr(_tl, "terrain"):
-        _tl.terrain = Terrain(str(srtm_cache))
-    return _tl.terrain
+# ERA5 and Terrain are shared across all worker threads.
+# Era5Land.lock (threading.Lock) serializes API fetches so only one thread
+# hits Open-Meteo at a time — prevents 429 rate-limit errors that occurred
+# when each thread had its own instance and all fetched simultaneously.
+# Terrain is also shared for the same reason.
+# (Both objects are thread-safe: fetches are locked, in-memory reads use the GIL.)
 
 
 # --- Helper: fractional month-of-year ---
@@ -510,7 +503,7 @@ def _process_one_tile(tile_num: int, tile: dict) -> str:
     if verbose:
         _safe_print(f"    Fetching SRTM ...")
     try:
-        elev_slope = _get_terrain().grid(wgs84_tf, (H, W))   # (2, H, W)
+        elev_slope = terrain.grid(wgs84_tf, (H, W))   # (2, H, W) — shared instance
         x[:, :, 14] = elev_slope[0].ravel()[:, None]
         x[:, :, 15] = elev_slope[1].ravel()[:, None]
     except Exception as e:
@@ -549,7 +542,7 @@ def _process_one_tile(tile_num: int, tile: dict) -> str:
         era5_key = (y_slot, m_slot)
         if era5_key not in era5_cache_tile:
             try:
-                e5 = _get_era5().grid(lat, lon, y_slot, m_slot)   # (2, N)
+                e5 = era5.grid(lat, lon, y_slot, m_slot)   # (2, N) — shared instance
                 era5_cache_tile[era5_key] = e5
             except Exception as e:
                 _safe_print(
