@@ -4,8 +4,9 @@ data_prep/sdp/file_io.py — Shared rasterio utilities for SDP GeoTIFF reading.
 SOURCE: Ported from geo_emb_sdp_pipeline/Embeddings_v2/Embeddings/SatelliteDataFetcher.py
         (functions _open, close_all, read_to_grid). All SDP imports removed.
 
-Thread-safe dataset cache (_DS_CACHE) keeps up to _DS_LIMIT open rasterio
-DatasetReaders to avoid open/close overhead when reading many tiles.
+Thread-safe dataset cache: each thread keeps its own LRU cache of open rasterio
+DatasetReaders (up to _DS_LIMIT per thread). No shared lock is needed — threads
+never share handles, so reads run fully in parallel.
 
 Main function:
     read_to_grid(path, dst_transform, shape, resampling, src_nodata, band)
@@ -27,38 +28,44 @@ from rasterio.warp import reproject, transform_bounds
 from rasterio.windows import from_bounds as window_from_bounds
 
 # ---------------------------------------------------------------------------
-# Dataset cache (keeps file handles open for reuse)
+# Thread-local dataset cache (one LRU dict per worker thread — no shared lock)
 # ---------------------------------------------------------------------------
-_DS_CACHE: Dict[str, rasterio.DatasetReader] = {}
-_DS_LOCK  = threading.RLock()   # re-entrant: read_to_grid holds it while _open takes it
-_DS_LIMIT = 64                   # max simultaneous open handles
+_tl       = threading.local()
+_DS_LIMIT = 64   # max open handles per thread
+
+
+def _get_cache() -> Dict[str, rasterio.DatasetReader]:
+    """Return this thread's dataset cache, creating it on first access."""
+    if not hasattr(_tl, "cache"):
+        _tl.cache = {}
+    return _tl.cache
 
 
 def _open(path: str) -> rasterio.DatasetReader:
-    """Return cached DatasetReader for path, opening and evicting as needed."""
-    with _DS_LOCK:
-        ds = _DS_CACHE.get(path)
-        if ds is None:
-            if len(_DS_CACHE) >= _DS_LIMIT:
-                evict = next(iter(_DS_CACHE))
-                try:
-                    _DS_CACHE.pop(evict).close()
-                except Exception:
-                    pass
-            ds = rasterio.open(path)
-            _DS_CACHE[path] = ds
-        return ds
+    """Return cached DatasetReader for path (thread-local), opening and evicting as needed."""
+    cache = _get_cache()
+    ds = cache.get(path)
+    if ds is None:
+        if len(cache) >= _DS_LIMIT:
+            evict = next(iter(cache))
+            try:
+                cache.pop(evict).close()
+            except Exception:
+                pass
+        ds = rasterio.open(path)
+        cache[path] = ds
+    return ds
 
 
 def close_all():
-    """Close all cached dataset handles. Call after a tile is fully processed."""
-    with _DS_LOCK:
-        for ds in _DS_CACHE.values():
-            try:
-                ds.close()
-            except Exception:
-                pass
-        _DS_CACHE.clear()
+    """Close all cached dataset handles for the current thread."""
+    cache = _get_cache()
+    for ds in cache.values():
+        try:
+            ds.close()
+        except Exception:
+            pass
+    cache.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -91,35 +98,34 @@ def read_to_grid(
     lon1, lat0 = lon0 + W * dst_transform.a, lat1 + H * dst_transform.e
 
     try:
-        with _DS_LOCK:
-            src    = _open(path)
-            s_crs  = src.crs or CRS.from_epsg(4326)
-            # Transform destination bounds to source CRS for window calculation
-            if s_crs.to_epsg() != 4326:
-                l, b, r, t = transform_bounds(
-                    CRS.from_epsg(4326), s_crs, lon0, lat0, lon1, lat1, densify_pts=21)
-            else:
-                l, b, r, t = lon0, lat0, lon1, lat1
-            px  = max(abs(src.transform.a), abs(src.transform.e))
-            win = window_from_bounds(
-                l - 2 * px, b - 2 * px, r + 2 * px, t + 2 * px,
-                transform=src.transform,
-            )
-            import math as _math
-            if any(not _math.isfinite(v) for v in
-                   [win.col_off, win.row_off, win.width, win.height]):
-                return None
-            win  = win.round_offsets().round_lengths()
-            full = rasterio.windows.Window(0, 0, src.width, src.height)
-            try:
-                win = win.intersection(full)
-            except Exception:
-                return None
-            if win.width <= 0 or win.height <= 0:
-                return None
-            data  = src.read(band, window=win).astype(np.float32)
-            w_tf  = src.window_transform(win)
-            nodata = src.nodata if src.nodata is not None else src_nodata
+        src    = _open(path)
+        s_crs  = src.crs or CRS.from_epsg(4326)
+        # Transform destination bounds to source CRS for window calculation
+        if s_crs.to_epsg() != 4326:
+            l, b, r, t = transform_bounds(
+                CRS.from_epsg(4326), s_crs, lon0, lat0, lon1, lat1, densify_pts=21)
+        else:
+            l, b, r, t = lon0, lat0, lon1, lat1
+        px  = max(abs(src.transform.a), abs(src.transform.e))
+        win = window_from_bounds(
+            l - 2 * px, b - 2 * px, r + 2 * px, t + 2 * px,
+            transform=src.transform,
+        )
+        import math as _math
+        if any(not _math.isfinite(v) for v in
+               [win.col_off, win.row_off, win.width, win.height]):
+            return None
+        win  = win.round_offsets().round_lengths()
+        full = rasterio.windows.Window(0, 0, src.width, src.height)
+        try:
+            win = win.intersection(full)
+        except Exception:
+            return None
+        if win.width <= 0 or win.height <= 0:
+            return None
+        data   = src.read(band, window=win).astype(np.float32)
+        w_tf   = src.window_transform(win)
+        nodata = src.nodata if src.nodata is not None else src_nodata
 
         # Mark nodata as NaN
         if nodata is not None:

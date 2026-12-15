@@ -109,10 +109,11 @@ ap.add_argument("--reprocess", action="store_true", help="Overwrite already-fini
 ap.add_argument("--s2-root",   default=None,        help="Override sdp.s2_root from config")
 ap.add_argument("--s1-root",   default=None,        help="Override sdp.s1_root from config")
 ap.add_argument("--out-dir",   default=None,        help="Override sdp.out_dir from config")
-ap.add_argument("--workers",   type=int, default=1,
-                help="Parallel tile-processing workers (default: 1). "
+ap.add_argument("--workers",   type=int, default=4,
+                help="Parallel tile-processing workers (default: 4). "
                      "Values > 1 use ThreadPoolExecutor; each worker "
-                     "gets its own ERA5/SRTM connection.")
+                     "gets its own ERA5/SRTM connection. "
+                     "Recommended: half the CPU core count (e.g. 4 on 8-core).")
 args = ap.parse_args()
 
 print(f"  Config    : {args.config}")
@@ -299,7 +300,8 @@ for granule_key, ref_path in sorted(granule_refs.items()):
                 crs=src_crs,
             ))
 
-MAX_SHARDS       = 120    # total sub-tiles to write (hardcoded)
+# --reprocess targets 80 shards (refresh existing set); normal run targets 120 (build fresh set)
+MAX_SHARDS       = 80 if args.reprocess else 120
 PIXELS_PER_SHARD = 1024  # pixels randomly sampled per shard (hardcoded)
 
 n_tiles = len(TilePlan)
@@ -316,6 +318,7 @@ _plan_idx  = _plan_rng.permutation(n_tiles)
 TilePlan   = [TilePlan[i] for i in _plan_idx]   # all tiles, loop breaks at MAX_SHARDS good ones
 print(f"  Shuffled {len(TilePlan)} tiles (seed=42)")
 print(f"  Will stop after     : {MAX_SHARDS} tiles with real S2 data (skips 100%-NaN tiles)")
+print(f"  Mode                : {'REPROCESS (overwrite existing, target 80)' if args.reprocess else 'NORMAL (skip valid existing, target 120)'}")
 print(f"  Pixels per shard    : {PIXELS_PER_SHARD}  (random sample from {sub_tile_px*sub_tile_px:,} px/block)")
 print(f"  Total training px   : {MAX_SHARDS * PIXELS_PER_SHARD:,}  (target)")
 print("SECTION 6: ✓ Tile plan ready\n")
@@ -361,6 +364,28 @@ for _yr_m in slots:
     except Exception:
         pass   # API error already handled inside grid()
 print(f"  ERA5 pre-warm done in {time.time()-_t_warm:.1f}s")
+
+# --- Pre-build per-slot filtered S2/S1 index (computed once, reused by all tiles) ---
+# Without this, s2_dekad_composite loops through ALL dates in s2_idx for EVERY slot
+# of EVERY tile — 36 × n_tiles passes through potentially hundreds of dates.
+# Pre-filtering reduces each call to only the dates that fall in that slot's window.
+print("  Pre-filtering S2/S1 indices per dekad slot ...", flush=True)
+slot_s2_idx: dict = {}   # slot["t"] → {date_str: prods}  (pre-filtered)
+slot_s1_idx: dict = {}   # slot["t"] → [(date_str, pols)] (pre-filtered)
+for _slot in slots:
+    _t       = _slot["t"]
+    _s_start = dt.date.fromisoformat(_slot["start"])
+    _s_end   = dt.date.fromisoformat(_slot["end"])
+    slot_s2_idx[_t] = {
+        ds: prods for ds, prods in s2_idx.items()
+        if _s_start <= dt.date(int(ds[:4]), int(ds[4:6]), int(ds[6:8])) < _s_end
+    }
+    slot_s1_idx[_t] = [
+        (ds, pols) for ds, pols in s1_idx
+        if _s_start <= dt.date(int(ds[:4]), int(ds[4:6]), int(ds[6:8])) < _s_end
+    ]
+_non_empty = sum(1 for v in slot_s2_idx.values() if v)
+print(f"  Slot index ready: {len(slots)} slots, {_non_empty} with S2 data")
 
 print("SECTION 7: ✓ API cache ready\n")
 
@@ -420,10 +445,23 @@ def _pixel_latlon(blk_tf: Affine, H: int, W: int) -> tuple:
 _total_tiles = len(TilePlan)
 
 
+def _is_valid_npz(path: Path) -> bool:
+    """
+    Return True if the NPZ file is loadable and contains a well-formed 'x' array.
+    A corrupted file (truncated, bad zip, wrong shape) returns False → will be reprocessed.
+    """
+    try:
+        z = np.load(path, allow_pickle=True)
+        x = z["x"]
+        return x.ndim == 3 and x.shape[2] == 17
+    except Exception:
+        return False
+
+
 def _process_one_tile(tile_num: int, tile: dict) -> str:
     """
     Process one sub-tile and write an NPZ shard.
-    Returns: "skip" | "ok" | "dry"
+    Returns: "skip" | "ok" | "dry" | "empty"
     Thread-safe: uses thread-local ERA5/Terrain and _safe_print for output.
     """
     tile_id = tile["tile_id"]
@@ -450,9 +488,12 @@ def _process_one_tile(tile_num: int, tile: dict) -> str:
 
     out_path = out_dir / f"{tile_id}.npz"
     if out_path.exists() and not args.reprocess:
-        if verbose:
-            _safe_print(f"  [{tile_num+1}/{_total_tiles}] [SKIP] {tile_id}")
-        return "skip"
+        if _is_valid_npz(out_path):
+            if verbose:
+                _safe_print(f"  [{tile_num+1}/{_total_tiles}] [SKIP] {tile_id} (valid)")
+            return "skip"
+        else:
+            _safe_print(f"  [{tile_num+1}/{_total_tiles}] [CORRUPT] {tile_id} — reprocessing")
 
     t0 = time.time()
     if verbose:
@@ -485,8 +526,8 @@ def _process_one_tile(tile_num: int, tile: dict) -> str:
 
         months[:, t] = _month_frac(mid_date)
 
-        # S2 composite  (wgs84_tf: read_to_grid always uses EPSG:4326 as dst_crs)
-        s2_bands_arr, doy_arr = s2_dekad_composite(s2_idx, slot, wgs84_tf, (H, W), p0)
+        # S2 composite — use pre-filtered per-slot index (much faster than full s2_idx)
+        s2_bands_arr, doy_arr = s2_dekad_composite(slot_s2_idx[slot["t"]], slot, wgs84_tf, (H, W), p0)
         x[:, t, 2:12] = s2_bands_arr.reshape(10, N).T
 
         # Refine month fraction from actual observed DOY
@@ -499,8 +540,8 @@ def _process_one_tile(tile_num: int, tile: dict) -> str:
             months[ok_doy, t] = np.array(
                 [_month_frac(d) for d in actual_dates], np.float32)
 
-        # S1 composite  (wgs84_tf: same reason as S2)
-        s1_vvvh = s1_dekad_composite(s1_idx, slot, wgs84_tf, (H, W))   # (2, H, W)
+        # S1 composite — use pre-filtered per-slot index
+        s1_vvvh = s1_dekad_composite(slot_s1_idx[slot["t"]], slot, wgs84_tf, (H, W))   # (2, H, W)
         x[:, t, 0] = s1_vvvh[0].ravel()
         x[:, t, 1] = s1_vvvh[1].ravel()
 
@@ -547,10 +588,11 @@ def _process_one_tile(tile_num: int, tile: dict) -> str:
 
     elapsed = time.time() - t0
     if verbose:
-        nan_pct = 100.0 * np.isnan(x[:, :, 2:12]).all(-1).mean()
+        nan_s2  = 100.0 * np.isnan(x[:, :, 2:12]).all(-1).mean()
+        nan_s1  = 100.0 * np.isnan(x[:, :, 0]).mean()   # VV as proxy for S1
         era5_ok = int(np.isfinite(x[:, :, 12]).sum())
         _safe_print(f"    Done in {elapsed:.1f}s  "
-                    f"nan_S2={nan_pct:.1f}%  era5_ok={era5_ok}  "
+                    f"nan_S2={nan_s2:.1f}%  nan_S1(VV)={nan_s1:.1f}%  era5_ok={era5_ok}  "
                     f"empty_px={n_empty_px}/{N}  sampled={len(x)}/{N}")
 
     if args.dry_run:
@@ -638,10 +680,11 @@ else:
 
 print()
 elapsed_total = time.time() - t_start_all
+print(f"  Mode            : {'REPROCESS (target 80)' if args.reprocess else 'NORMAL (target 120)'}")
 print(f"  Tiles attempted : {n_ok + n_skip + n_empty}")
 print(f"  Saved (new)     : {n_ok}")
-print(f"  Skipped (exist) : {n_skip}")
-print(f"  Skipped (empty) : {n_empty}  ← tiles with 100% NaN S2 (outside swath / all clouds)")
+print(f"  Skipped (valid) : {n_skip}  ← existing NPZ passed corruption check")
+print(f"  Skipped (empty) : {n_empty}  ← S2 >60% NaN (outside swath / all clouds)")
 print(f"  Good shards     : {n_ok + n_skip} / {MAX_SHARDS}")
 print(f"  Elapsed         : {elapsed_total:.1f}s")
 print("SECTION 8: ✓ Tile processing done\n")
