@@ -1,0 +1,50 @@
+{
+    "_comment": "Standalone classification config. Copy to config_classification.json and fill paths.",
+
+    "parallel_jobs"      : 2,
+    "job_timeout_seconds": 7200,
+
+    "base_config": {
+        "thresholds"         : [0.5, 0.55, 0.6, 0.65, 0.7],
+        "train_models"       : ["rf", "xgb", "ensemble"],
+        "infer_model"        : "ensemble",
+        "batch_size"         : 10000,
+        "max_pixels_per_tile": 10000,
+        "max_total_pixels"   : 400000,
+        "test_size"          : 0.2,
+        "merge_mode"         : "max",
+        "agri_keep_value"    : 1,
+        "clip_resampling"    : "bilinear",
+        "area_crs"           : "EPSG:32644",
+        "window_size"        : 2048,
+        "overwrite"          : false,
+        "sieve_threshold"    : 100,
+        "sieve_connectivity" : 4
+    },
+
+    "jobs": [
+        {
+            "_comment": "Training mode — trains models then runs prediction",
+            "name"              : "Nandyal_Cotton_Training",
+            "mode"              : "training",
+            "crop_name"         : "Cotton",
+            "embeddings_dir"    : "/path/to/embeddings",
+            "cls_output_dir"    : "/path/to/classification_output",
+            "agri_mask_tif"     : null,
+            "gt_mask_tif"       : "/path/to/cotton_labels.tif",
+            "training_model_dir": null,
+            "run_tag"           : ""
+        },
+        {
+            "_comment": "Prediction mode — uses existing trained models",
+            "name"              : "Nandyal_Cotton_Prediction",
+            "mode"              : "prediction",
+            "crop_name"         : "Cotton",
+            "embeddings_dir"    : "/path/to/embeddings",
+            "cls_output_dir"    : "/path/to/classification_pred",
+            "agri_mask_tif"     : null,
+            "gt_mask_tif"       : null,
+            "training_model_dir": "/path/to/classification_output/01_training"
+        }
+    ]
+}

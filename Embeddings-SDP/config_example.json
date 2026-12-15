@@ -1,0 +1,75 @@
+{
+    "_comment": "Embeddings-SDP config. Copy to config.json and fill in paths.",
+
+    "parallel_jobs": 2,
+    "job_timeout_seconds": 7200,
+
+    "base_config": {
+        "_comment": "Shared settings applied to every job. Per-job keys override these.",
+
+        "weights_path": "/path/to/vge2_encoder.pt",
+
+        "cache_dir": "/path/to/cache/embeddings",
+
+        "tile_px": 512,
+        "workers": 2,
+        "attention_budget_gb": 1.0,
+        "mask_to_aoi": true,
+        "oom_wait_max_seconds": 300,
+
+        "active": {
+            "S1":            true,
+            "S2":            true,
+            "ERA5":          true,
+            "SRTM":          true,
+            "DYNAMIC_WORLD": false
+        },
+
+        "log_dir": "logs"
+    },
+
+    "folder_paths": [
+        {
+            "_comment": "Job 1 — Jalna district, Jun 2024 to May 2025",
+            "name":       "Jalna_Jun2024",
+            "s1_root":    "/data/jalna/s1",
+            "s2_root":    "/data/jalna/s2",
+            "startdate":  20240601,
+            "n_months":   12,
+            "output_dir": "/output/jalna_jun2024",
+            "geojson":    "/data/jalna/aoi.geojson"
+        },
+        {
+            "_comment": "Job 2 — Parbhani district (overrides workers for larger area)",
+            "name":       "Parbhani_Jun2024",
+            "s1_root":    "/data/parbhani/s1",
+            "s2_root":    "/data/parbhani/s2",
+            "startdate":  20240601,
+            "n_months":   12,
+            "output_dir": "/output/parbhani_jun2024",
+            "geojson":    "/data/parbhani/aoi.geojson",
+            "workers":    4
+        },
+        {
+            "_comment": "Job 3 — inline GeoJSON bbox (lon_min, lat_min, lon_max, lat_max)",
+            "name":       "CustomBBox_2025",
+            "s1_root":    "/data/custom/s1",
+            "s2_root":    "/data/custom/s2",
+            "startdate":  20250101,
+            "n_months":   6,
+            "output_dir": "/output/custom_jan2025",
+            "geojson": {
+                "type": "Feature",
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[
+                        [75.5, 18.5], [76.5, 18.5],
+                        [76.5, 19.5], [75.5, 19.5],
+                        [75.5, 18.5]
+                    ]]
+                },
+                "properties": {}
+            }
+        }
+    ]
+}
