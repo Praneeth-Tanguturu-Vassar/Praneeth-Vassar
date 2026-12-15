@@ -230,8 +230,12 @@ def s2_dekad_composite(
                 if r is not None:
                     arr[i] = r
 
-            # Pixels where we have valid reflectance
-            have = np.isfinite(arr).all(0) & (arr > 0).any(0)
+            # Pixels where we have valid reflectance.
+            # Require B2 (index 0) to be readable + at least 7/10 bands non-NaN.
+            # This tolerates corrupted individual band files (e.g. B07.tif ZIPDecode error)
+            # while still skipping pixels with no meaningful optical signal.
+            _n_valid = np.isfinite(arr).sum(0)
+            have = np.isfinite(arr[0]) & (_n_valid >= 7) & (arr > 0).any(0)
 
             # SCL-based ranking
             if scl is not None:

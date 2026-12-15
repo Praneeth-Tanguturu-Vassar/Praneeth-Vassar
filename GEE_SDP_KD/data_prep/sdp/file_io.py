@@ -143,7 +143,5 @@ def read_to_grid(
 
     except Exception as e:
         # Don't propagate; caller treats None as "file doesn't cover this area"
-        import traceback
-        traceback.print_exc()
         print(f"    [file_io] Warning: {Path(path).name}: {e}")
         return None
