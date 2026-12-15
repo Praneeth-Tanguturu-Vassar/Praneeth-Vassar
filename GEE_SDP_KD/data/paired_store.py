@@ -73,15 +73,19 @@ class PairedPixelDataset(Dataset):
                 f"  Run prepare_sdp_data.py first."
             )
 
+        # GEE shards may be nested under cy<year>/ subdirectories while SDP shards are flat.
+        # Build a stem → path index so the lookup is structure-agnostic.
+        gee_index = {p.stem: p for p in gee_root.rglob("*.npz")}
+        print(f"  GEE shards found : {len(gee_index)}")
+
         pairs = []
         for sdp_path in sdp_files:
-            rel = sdp_path.relative_to(sdp_root)
-            gee_path = gee_root / rel
-            if gee_path.exists():
+            gee_path = gee_index.get(sdp_path.stem)
+            if gee_path is not None:
                 pairs.append((sdp_path, gee_path))
             else:
                 if verbose:
-                    print(f"  [WARN] No GEE shard for {rel} — skipping")
+                    print(f"  [WARN] No GEE shard for {sdp_path.name} — skipping")
 
         if not pairs:
             raise FileNotFoundError(

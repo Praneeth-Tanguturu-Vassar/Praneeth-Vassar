@@ -405,9 +405,13 @@ def extract_tile(tile_id: str, bbox, year: int, cfg: ExtractConfig,
         Path to saved .npz, or None if skipped.
     """
     ee = _ee()
-    out = Path(cfg.out_dir) / f"cy{year}" / f"{tile_id}{tag}.npz"
+    out = Path(cfg.out_dir) / f"{tile_id}{tag}.npz"
     if out.exists():
         return out   # resumable: skip finished tiles
+    # Backward-compat: if the shard exists under the old cy{year}/ layout, use it as-is.
+    legacy = Path(cfg.out_dir) / f"cy{year}" / f"{tile_id}{tag}.npz"
+    if legacy.exists():
+        return legacy
     out.parent.mkdir(parents=True, exist_ok=True)
 
     geom   = ee.Geometry.Rectangle(list(bbox))

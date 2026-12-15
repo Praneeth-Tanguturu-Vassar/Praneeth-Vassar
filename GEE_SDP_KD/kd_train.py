@@ -192,7 +192,7 @@ Examples:
   python kd_train.py --config configs/kd_sdp.yaml --max-shards 5  # quick smoke test
     """
 )
-ap.add_argument("--config",     required=True, help="Path to YAML config file")
+ap.add_argument("--config",     default="configs/kd_sdp.yaml", help="Path to YAML config file")
 ap.add_argument("--resume",     action="store_true", help="Resume from last.pt checkpoint")
 ap.add_argument("--max-shards", type=int, default=None,
                 help="Limit number of NPZ shard pairs loaded (overrides training.max_shards in config; "

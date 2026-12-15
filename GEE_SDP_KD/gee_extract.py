@@ -84,7 +84,7 @@ ap = argparse.ArgumentParser(
     description="Download GEE pixel time series at the same locations as SDP shards",
     formatter_class=argparse.RawDescriptionHelpFormatter,
 )
-ap.add_argument("--config",       required=True,      help="Path to kd_sdp.yaml")
+ap.add_argument("--config",       default="configs/kd_sdp.yaml", help="Path to kd_sdp.yaml")
 ap.add_argument("--check-access", action="store_true", help="Verify GEE credentials and exit")
 ap.add_argument("--debug-one",    action="store_true", help="Extract one shard, single-threaded")
 ap.add_argument("--limit",        type=int,            help="Extract only N shards (for quick tests)")
