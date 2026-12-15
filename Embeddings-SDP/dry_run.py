@@ -34,7 +34,9 @@ import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+_ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(_ROOT))               # for Crop_Classification package
+sys.path.insert(0, str(_ROOT / "Embeddings")) # vge2_core, satellite_fetcher, data_prep, …
 
 PASS = "PASS"
 FAIL = "FAIL"

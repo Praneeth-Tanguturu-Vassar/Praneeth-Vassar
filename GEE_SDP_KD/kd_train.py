@@ -114,8 +114,11 @@ def evaluate_encoder(model, dataloader, device, max_pixels=5000):
             emb = model(x, dw, latlon, months, band_mask)   # (B, 128)
             all_emb.append(emb.cpu().numpy())
 
-            # DW majority class per pixel (class 9 = missing sentinel)
-            dw_np = dw.cpu().numpy()   # (B, T)
+            # DW majority class per pixel (class 9 = missing sentinel).
+            # SDP shards always have dw=9 (Dynamic World is GEE-only).
+            # Use gee_dw for labels when available; fall back to sdp dw.
+            _dw_lbl = batch.get("gee_dw", batch["dw"])
+            dw_np = _dw_lbl.cpu().numpy()   # (B, T)
             for row in dw_np:
                 valid = row[row < 9]
                 all_lbl.append(int(np.bincount(valid).argmax()) if len(valid) else -1)
@@ -929,13 +932,13 @@ for epoch in range(start_epoch, TR["epochs"]):
 
     # Per-epoch human-readable text log (IST-timestamped file in logs/)
     _now_line = _dt.datetime.now(_IST).strftime('%Y-%m-%d %H:%M:%S IST')
-    _line = (f"[{_now_line}] ep={epoch:04d}/{TR['epochs']-1:04d} | "
+    _line = (f"[{_now_line}] ep={epoch+1:04d}/{TR['epochs']:04d} | "
              f"loss={epoch_loss:.6f} | cos={epoch_cos_avg:.4f} | "
              f"mae={float(np.mean(epoch_mae_vals)):.5f} | "
              f"bt={float(np.mean(epoch_bt_vals)):.5f} | "
              f"curve={float(np.mean(epoch_cv_vals)):.5f} | "
              f"kd_w={kd_w:.3f} | lr={optimizer.param_groups[0]['lr']:.2e} | "
-             f"elapsed={elapsed:.1f}s")
+             f"elapsed={elapsed:.1f}s | noise={'YES' if _noise_applied else 'no'}")
     if is_best:
         _line += "  ← BEST"
     if ep_eval is not None:

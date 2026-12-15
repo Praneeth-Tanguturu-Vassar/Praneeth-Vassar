@@ -103,7 +103,9 @@ import sys
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+_ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(_ROOT))               # for Crop_Classification package
+sys.path.insert(0, str(_ROOT / "Embeddings")) # for vge2_core, embeddings_pipeline, data_prep, …
 
 from run_embeddings_pipeline import (        # noqa: E402
     _build_job_config as _build_emb_config,

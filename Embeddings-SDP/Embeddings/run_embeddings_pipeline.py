@@ -109,13 +109,34 @@ def setup_logger(log_dir: Path, name: str = "embeddings") -> tuple:
 
 
 # ============================================================ config helpers
-def _load_geojson(value):
-    """Accept a GeoJSON dict, a JSON string, or a file path."""
+def _load_shapefile(path: Path, column: str | None, value: str | None) -> dict:
+    """Read a shapefile/GPKG, optionally filter by column=value, return GeoJSON Feature."""
+    import geopandas as gpd
+    from shapely.geometry import mapping
+
+    gdf = gpd.read_file(str(path)).to_crs("EPSG:4326")
+    if column and value:
+        mask = gdf[column].astype(str).str.strip().str.lower() == str(value).strip().lower()
+        gdf = gdf[mask]
+        if gdf.empty:
+            avail = sorted(gpd.read_file(str(path))[column].dropna().unique().tolist())
+            raise ValueError(
+                f"No features with {column}={value!r} in {path}. "
+                f"Available values: {avail}"
+            )
+    geom = gdf.geometry.union_all() if hasattr(gdf.geometry, "union_all") else gdf.geometry.unary_union
+    return {"type": "Feature", "geometry": mapping(geom), "properties": {}}
+
+
+def _load_geojson(value, shp_column: str | None = None, shp_value: str | None = None):
+    """Accept a GeoJSON dict, JSON string, file path (.json/.geojson), or shapefile (.shp/.gpkg)."""
     if isinstance(value, dict):
         return value
     if isinstance(value, str):
         p = Path(value)
         if p.exists():
+            if p.suffix.lower() in (".shp", ".gpkg"):
+                return _load_shapefile(p, shp_column, shp_value)
             with open(p) as f:
                 return json.load(f)
         try:
@@ -134,7 +155,11 @@ def _build_job_config(base: dict, job: dict) -> dict:
     """
     cfg = dict(base)
     cfg.update(job)
-    cfg["geojson"] = _load_geojson(cfg["geojson"])
+    cfg["geojson"] = _load_geojson(
+        cfg["geojson"],
+        shp_column=cfg.get("shp_column"),
+        shp_value=cfg.get("shp_value"),
+    )
     return cfg
 
 
