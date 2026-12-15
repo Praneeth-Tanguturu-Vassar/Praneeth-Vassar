@@ -384,25 +384,29 @@ else:
         print(f"  Model          : {_MLFLOW_MODEL_NAME}  version {_MLFLOW_MODEL_VERSION}")
         print(f"  Target path    : {_teacher_ckpt_path}")
 
-        _client = _mlflow.tracking.MlflowClient()
-        _mv     = _client.get_model_version(_MLFLOW_MODEL_NAME, _MLFLOW_MODEL_VERSION)
-        print(f"  Artifact source: {_mv.source}")
+        _teacher_ckpt_path.parent.mkdir(parents=True, exist_ok=True)
 
-        _dl_dir = _mlflow.artifacts.download_artifacts(_mv.source)
+        # Use models:/<name>/<version> URI — _mv.source gives a GitLab URL
+        # that MLflow's HTTP artifact repo cannot parse (ValueError: not enough values).
+        _dl_dir = _mlflow.artifacts.download_artifacts(
+            artifact_uri=f"models:/{_MLFLOW_MODEL_NAME}/{_MLFLOW_MODEL_VERSION}",
+            dst_path=str(_teacher_ckpt_path.parent),
+        )
         print(f"  Downloaded to  : {_dl_dir}")
         _mlflow_download_dir = _dl_dir
 
-        # Find .pt file — prefer base_weights / best_weights names
-        _pt_files = sorted(_glob.glob(_os.path.join(_dl_dir, "**", "*.pt"), recursive=True))
-        if not _pt_files:
-            raise FileNotFoundError(f"No .pt file found in MLflow artifacts at {_dl_dir}")
-        _src_pt = _pt_files[0]
-        for _f in _pt_files:
-            if any(k in _os.path.basename(_f) for k in ("base_weights", "best_weights")):
-                _src_pt = _f
-                break
+        # Find best.pt in the downloaded directory
+        _dl_path = Path(_dl_dir)
+        _candidates = list(_dl_path.rglob("best.pt")) if _dl_path.is_dir() else []
+        if not _candidates:
+            # fallback: any .pt file
+            _candidates = list(_dl_path.rglob("*.pt")) if _dl_path.is_dir() else []
+            if _dl_path.is_file() and _dl_path.suffix == ".pt":
+                _candidates = [_dl_path]
+        if not _candidates:
+            raise FileNotFoundError(f"best.pt not found in MLflow artifacts at {_dl_dir}")
+        _src_pt = _candidates[0]
 
-        _teacher_ckpt_path.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(_src_pt, _teacher_ckpt_path)
         print(f"  Copied {Path(_src_pt).name}  →  {_teacher_ckpt_path}")
 
