@@ -505,9 +505,10 @@ def _process_one_tile(tile_num: int, tile: dict) -> str:
     n_empty_px = int(s2_missing.sum())
     latlon     = np.stack([lat, lon], axis=1)   # (N, 2)
 
-    # --- Skip tiles with no S2 data at all (outside swath or fully cloud-covered) ---
-    if n_empty_px == N:
-        _safe_print(f"  [{tile_num+1}] [EMPTY] {tile_id}: S2=100% NaN → skipping, trying next tile")
+    # --- Skip tiles where S2 is too sparse (outside swath or heavily cloud-covered) ---
+    S2_NAN_THRESHOLD = 0.60   # skip if >60% of pixels have all-NaN S2 across all timesteps
+    if n_empty_px / N > S2_NAN_THRESHOLD:
+        _safe_print(f"  [{tile_num+1}] [EMPTY] {tile_id}: S2={100*n_empty_px/N:.0f}% NaN > {S2_NAN_THRESHOLD:.0%} → skipping")
         return "empty"
 
     # --- Random pixel sampling (matches Rajesh's sparse-pixel-per-tile approach) ---
