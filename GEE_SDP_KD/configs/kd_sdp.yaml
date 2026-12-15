@@ -17,7 +17,7 @@ paths:
 
   # Directory containing NPZ training shards prepared by prepare_sdp_geotiff.py.
   # Each .npz must have keys: x (N,T,17), dw (N,T), latlon (N,2), months (N,T)
-  sdp_data_dir: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/output/sdp_shards"
+  sdp_data_dir: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/output/sdp_shards_wc"
 
   # Where training outputs (checkpoints, logs) are saved.
   run_dir: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/output/runs/kd_nandyal_a4000"
@@ -51,7 +51,7 @@ sdp:
 
   # Where the student NPZ shards are saved (input to kd_train.py student side).
   # Must match paths.sdp_data_dir above.
-  out_dir: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/output/sdp_shards"
+  out_dir: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/output/sdp_shards_wc"
 
   # Sub-tile size (pixels). Each S2 granule is split into NxN pixel blocks.
   # Each block → one NPZ shard with N = sub_tile_px^2 pixels.
@@ -245,8 +245,8 @@ gee:
 # -----------------------------------------------------------------------------
 region:
   # --- Option 1: Bounding box (degrees) — simplest ---
-  # Andhra Pradesh approximate bounds
-  bbox: [77.0, 12.5, 84.5, 20.0]
+  # Nandyal district, Andhra Pradesh (covers MGRS tiles T43PG*/T43PH*/T44PK*)
+  bbox: [77.8, 14.8, 80.5, 17.0]
 
   # --- Option 2: Shapefile with district polygons ---
   # Comment out bbox and uncomment these when you have a shapefile.
