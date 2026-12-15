@@ -243,7 +243,18 @@ def _shard_to_gee(sdp_path: Path, default_year: int) -> tuple:
     rel_path  = sdp_path.relative_to(SDP_DIR)
     out_path  = Path(cfg.out_dir) / rel_path
     if out_path.exists():
-        return sdp_path, "skipped"
+        # Integrity check: a truncated/empty write leaves a corrupt NPZ.
+        # Try loading it and verifying the required keys before skipping.
+        try:
+            _z = np.load(out_path, allow_pickle=False)
+            _ = _z["x"]; _ = _z["latlon"]   # required keys
+            return sdp_path, "skipped"
+        except Exception as _e:
+            print(f"  [WARN] {out_path.name}: corrupt/incomplete ({_e}) — re-extracting")
+            try:
+                out_path.unlink()
+            except OSError:
+                pass
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     # --- Load SDP shard ---
