@@ -13,7 +13,7 @@ paths:
   # Path to the GEE-trained VGE-2 checkpoint (the teacher).
   # Expected filename: best_weights_epoch_508.pt  or  base_weights.pt
   # Place it in the 'weights/' folder.
-  teacher_checkpoint: "weights/base_weights.pt"
+  teacher_checkpoint: "/media/vassarml/HDD/Praneeth/Weights/best.pt"
 
   # Directory containing NPZ training shards prepared by prepare_sdp_geotiff.py.
   # Each .npz must have keys: x (N,T,17), dw (N,T), latlon (N,2), months (N,T)

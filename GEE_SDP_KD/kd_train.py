@@ -368,49 +368,54 @@ _MLFLOW_MODEL_VERSION  = "1.0.1"
 _teacher_ckpt_path    = Path(P["teacher_checkpoint"])
 _mlflow_download_dir  = None   # set below; used for cleanup in SECTION 14
 
-try:
-    import mlflow as _mlflow
+if _teacher_ckpt_path.exists():
+    # Weights already on disk — skip MLflow download entirely.
+    print(f"  Weights found at {_teacher_ckpt_path} — skipping MLflow download.")
+else:
+    try:
+        import mlflow as _mlflow
 
-    # GitLab PAT authentication (username can be any non-empty string)
-    _os.environ["MLFLOW_TRACKING_USERNAME"] = "api"
-    _os.environ["MLFLOW_TRACKING_PASSWORD"] = _MLFLOW_TRACKING_TOKEN
-    _mlflow.set_tracking_uri(_MLFLOW_TRACKING_URI)
+        # GitLab MLflow uses Bearer token — only set MLFLOW_TRACKING_TOKEN.
+        # Setting USERNAME/PASSWORD alongside it causes Basic auth to override Bearer.
+        _os.environ["MLFLOW_TRACKING_TOKEN"] = _MLFLOW_TRACKING_TOKEN
+        _mlflow.set_tracking_uri(_MLFLOW_TRACKING_URI)
 
-    print(f"  MLflow URI     : {_MLFLOW_TRACKING_URI}")
-    print(f"  Model          : {_MLFLOW_MODEL_NAME}  version {_MLFLOW_MODEL_VERSION}")
-    print(f"  Target path    : {_teacher_ckpt_path}")
+        print(f"  MLflow URI     : {_MLFLOW_TRACKING_URI}")
+        print(f"  Model          : {_MLFLOW_MODEL_NAME}  version {_MLFLOW_MODEL_VERSION}")
+        print(f"  Target path    : {_teacher_ckpt_path}")
 
-    _client = _mlflow.tracking.MlflowClient()
-    _mv     = _client.get_model_version(_MLFLOW_MODEL_NAME, _MLFLOW_MODEL_VERSION)
-    print(f"  Artifact source: {_mv.source}")
+        _client = _mlflow.tracking.MlflowClient()
+        _mv     = _client.get_model_version(_MLFLOW_MODEL_NAME, _MLFLOW_MODEL_VERSION)
+        print(f"  Artifact source: {_mv.source}")
 
-    _dl_dir = _mlflow.artifacts.download_artifacts(_mv.source)
-    print(f"  Downloaded to  : {_dl_dir}")
-    _mlflow_download_dir = _dl_dir
+        _dl_dir = _mlflow.artifacts.download_artifacts(_mv.source)
+        print(f"  Downloaded to  : {_dl_dir}")
+        _mlflow_download_dir = _dl_dir
 
-    # Find .pt file — prefer base_weights / best_weights names
-    _pt_files = sorted(_glob.glob(_os.path.join(_dl_dir, "**", "*.pt"), recursive=True))
-    if not _pt_files:
-        raise FileNotFoundError(f"No .pt file found in MLflow artifacts at {_dl_dir}")
-    _src_pt = _pt_files[0]
-    for _f in _pt_files:
-        if any(k in _os.path.basename(_f) for k in ("base_weights", "best_weights")):
-            _src_pt = _f
-            break
+        # Find .pt file — prefer base_weights / best_weights names
+        _pt_files = sorted(_glob.glob(_os.path.join(_dl_dir, "**", "*.pt"), recursive=True))
+        if not _pt_files:
+            raise FileNotFoundError(f"No .pt file found in MLflow artifacts at {_dl_dir}")
+        _src_pt = _pt_files[0]
+        for _f in _pt_files:
+            if any(k in _os.path.basename(_f) for k in ("base_weights", "best_weights")):
+                _src_pt = _f
+                break
 
-    _teacher_ckpt_path.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(_src_pt, _teacher_ckpt_path)
-    print(f"  Copied {Path(_src_pt).name}  →  {_teacher_ckpt_path}")
+        _teacher_ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(_src_pt, _teacher_ckpt_path)
+        print(f"  Copied {Path(_src_pt).name}  →  {_teacher_ckpt_path}")
 
-except ImportError:
-    raise ImportError("[ERROR] mlflow not found. Run: pip install mlflow")
-except Exception as _e:
-    raise RuntimeError(
-        f"[ERROR] MLflow download failed:\n  {_e}\n"
-        f"  Check MLFLOW_TRACKING_URI, model name/version, and token."
-    )
+    except ImportError:
+        raise ImportError("[ERROR] mlflow not found. Run: pip install mlflow")
+    except Exception as _e:
+        raise RuntimeError(
+            f"[ERROR] MLflow download failed:\n  {_e}\n"
+            f"  Place weights manually at: {_teacher_ckpt_path}\n"
+            f"  Then re-run kd_train.py (MLflow download is skipped if file exists)."
+        )
 
-print("SECTION 6b: ✓ Teacher weights downloaded from MLflow\n")
+print("SECTION 6b: ✓ Teacher weights ready\n")
 
 
 # =============================================================================
