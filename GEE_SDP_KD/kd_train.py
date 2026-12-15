@@ -407,8 +407,11 @@ else:
             raise FileNotFoundError(f"best.pt not found in MLflow artifacts at {_dl_dir}")
         _src_pt = _candidates[0]
 
-        shutil.copy2(_src_pt, _teacher_ckpt_path)
-        print(f"  Copied {Path(_src_pt).name}  →  {_teacher_ckpt_path}")
+        if Path(_src_pt).resolve() != _teacher_ckpt_path.resolve():
+            shutil.copy2(_src_pt, _teacher_ckpt_path)
+            print(f"  Copied {Path(_src_pt).name}  →  {_teacher_ckpt_path}")
+        else:
+            print(f"  Weights already at target path — no copy needed.")
 
     except ImportError:
         raise ImportError("[ERROR] mlflow not found. Run: pip install mlflow")
