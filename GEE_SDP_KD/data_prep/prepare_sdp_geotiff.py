@@ -443,8 +443,8 @@ def _process_one_tile(tile_num: int, tile: dict) -> str:
 
         months[:, t] = _month_frac(mid_date)
 
-        # S2 composite
-        s2_bands_arr, doy_arr = s2_dekad_composite(s2_idx, slot, blk_tf, (H, W), p0)
+        # S2 composite  (wgs84_tf: read_to_grid always uses EPSG:4326 as dst_crs)
+        s2_bands_arr, doy_arr = s2_dekad_composite(s2_idx, slot, wgs84_tf, (H, W), p0)
         x[:, t, 2:12] = s2_bands_arr.reshape(10, N).T
 
         # Refine month fraction from actual observed DOY
@@ -457,8 +457,8 @@ def _process_one_tile(tile_num: int, tile: dict) -> str:
             months[ok_doy, t] = np.array(
                 [_month_frac(d) for d in actual_dates], np.float32)
 
-        # S1 composite
-        s1_vvvh = s1_dekad_composite(s1_idx, slot, blk_tf, (H, W))   # (2, H, W)
+        # S1 composite  (wgs84_tf: same reason as S2)
+        s1_vvvh = s1_dekad_composite(s1_idx, slot, wgs84_tf, (H, W))   # (2, H, W)
         x[:, t, 0] = s1_vvvh[0].ravel()
         x[:, t, 1] = s1_vvvh[1].ravel()
 
