@@ -297,10 +297,19 @@ PIXELS_PER_SHARD = 1024  # pixels randomly sampled per shard (hardcoded)
 n_tiles = len(TilePlan)
 print(f"  Sub-tile size       : {sub_tile_px} × {sub_tile_px} px")
 print(f"  Total sub-tiles     : {n_tiles}")
-TilePlan = TilePlan[:MAX_SHARDS]
-print(f"  Capped to           : {len(TilePlan)} shards  (MAX_SHARDS={MAX_SHARDS})")
+
+# Shuffle so we sample from throughout the granule (not just top-left corner,
+# which may be outside the S2 swath).  Keep ALL tiles — the processing loop
+# stops as soon as MAX_SHARDS tiles with actual S2 data have been written.
+# Tiles that are 100% NaN in S2 (outside swath or entirely cloud-covered)
+# are skipped automatically and the next tile is tried instead.
+_plan_rng = np.random.default_rng(42)
+_plan_idx  = _plan_rng.permutation(n_tiles)
+TilePlan   = [TilePlan[i] for i in _plan_idx]   # all tiles, loop breaks at MAX_SHARDS good ones
+print(f"  Shuffled {len(TilePlan)} tiles (seed=42)")
+print(f"  Will stop after     : {MAX_SHARDS} tiles with real S2 data (skips 100%-NaN tiles)")
 print(f"  Pixels per shard    : {PIXELS_PER_SHARD}  (random sample from {sub_tile_px*sub_tile_px:,} px/block)")
-print(f"  Total training px   : {len(TilePlan) * PIXELS_PER_SHARD:,}")
+print(f"  Total training px   : {MAX_SHARDS * PIXELS_PER_SHARD:,}  (target)")
 print("SECTION 6: ✓ Tile plan ready\n")
 
 
@@ -403,6 +412,28 @@ def _process_one_tile(tile_num: int, tile: dict) -> str:
     else:
         wgs84_tf = blk_tf
 
+    # -- Diagnostic for first tile: confirm wgs84 bounds look sane --
+    if tile_num == 0:
+        _safe_print(f"    [diag] blk_tf  origin=({blk_tf.c:.1f}, {blk_tf.f:.1f})  "
+                    f"px=({blk_tf.a:.4f}, {blk_tf.e:.4f})")
+        _safe_print(f"    [diag] wgs84_tf origin=({wgs84_tf.c:.5f}, {wgs84_tf.f:.5f})  "
+                    f"px=({wgs84_tf.a:.7f}, {wgs84_tf.e:.7f})")
+        _safe_print(f"    [diag] bbox: lon=[{wgs84_tf.c:.4f}, {wgs84_tf.c+W*wgs84_tf.a:.4f}]  "
+                    f"lat=[{wgs84_tf.f+H*wgs84_tf.e:.4f}, {wgs84_tf.f:.4f}]")
+        # Test read_to_grid on the first available S2 band
+        _first_date = sorted(s2_idx.keys())[0] if s2_idx else None
+        if _first_date:
+            _first_prods = s2_idx[_first_date]
+            _first_gk    = next(iter(_first_prods))
+            _first_bands = _first_prods[_first_gk]
+            _test_band   = next((b for b in ["B2", "B3", "B4"] if b in _first_bands), None)
+            if _test_band:
+                from rasterio.enums import Resampling as _RS
+                from data_prep.sdp.file_io import read_to_grid as _r2g
+                _test = _r2g(_first_bands[_test_band], wgs84_tf, (H, W), _RS.nearest, src_nodata=0)
+                _safe_print(f"    [diag] read_to_grid test ({_first_date}/{_first_gk}/{_test_band}): "
+                            f"{'None (no overlap!)' if _test is None else f'shape={_test.shape} nan%={100*np.isnan(_test).mean():.1f}'}")
+
     year     = crop_years[0]
     slots_yr = plan_slots(year, start_month, n_months, passes=3) if year != _ref_year else slots
 
@@ -484,9 +515,14 @@ def _process_one_tile(tile_num: int, tile: dict) -> str:
         x[:, :, 16] = np.clip((b8 - b4) / denom, -1.0, 1.0)
     x[:, :, 16][np.isnan(b8) | np.isnan(b4)] = np.nan
 
-    s2_missing = np.isnan(x[:, :, 2:12]).all(-1).all(-1)   # (N,) bool
+    s2_missing = np.isnan(x[:, :, 2:12]).all(-1).all(-1)   # (N,) bool — pixels with ALL S2 NaN
     n_empty_px = int(s2_missing.sum())
     latlon     = np.stack([lat, lon], axis=1)   # (N, 2)
+
+    # --- Skip tiles with no S2 data at all (outside swath or fully cloud-covered) ---
+    if n_empty_px == N:
+        _safe_print(f"  [{tile_num+1}] [EMPTY] {tile_id}: S2=100% NaN → skipping, trying next tile")
+        return "empty"
 
     # --- Random pixel sampling (matches Rajesh's sparse-pixel-per-tile approach) ---
     if N > PIXELS_PER_SHARD:
@@ -500,9 +536,10 @@ def _process_one_tile(tile_num: int, tile: dict) -> str:
     elapsed = time.time() - t0
     if verbose:
         nan_pct = 100.0 * np.isnan(x[:, :, 2:12]).all(-1).mean()
+        era5_ok = int(np.isfinite(x[:, :, 12]).sum())
         _safe_print(f"    Done in {elapsed:.1f}s  "
-                    f"nan_S2={nan_pct:.1f}%  empty_px={n_empty_px}/{N}  "
-                    f"sampled={len(x)}/{N}")
+                    f"nan_S2={nan_pct:.1f}%  era5_ok={era5_ok}  "
+                    f"empty_px={n_empty_px}/{N}  sampled={len(x)}/{N}")
 
     if args.dry_run:
         return "dry"
@@ -522,47 +559,69 @@ def _process_one_tile(tile_num: int, tile: dict) -> str:
 
 
 # --- Dispatch: serial or parallel ---
+# Stop once MAX_SHARDS tiles with real S2 data are written.
+# Tiles returning "empty" (100% NaN S2) are skipped and the next tile is tried.
 n_ok, n_skip, n_empty = 0, 0, 0
 t_start_all = time.time()
 
 if args.workers <= 1:
     # Serial path — close rasterio handles after each tile to cap open-file count.
     for tile_num, tile in enumerate(TilePlan):
+        n_good = n_ok + n_skip   # already-written shards (new + pre-existing)
+        if n_good >= MAX_SHARDS:
+            print(f"  Reached {MAX_SHARDS} good shards after {tile_num} tile attempts — done.")
+            break
         status = _process_one_tile(tile_num, tile)
         if status in ("ok", "dry"):
             n_ok += 1
         elif status == "skip":
             n_skip += 1
+        elif status == "empty":
+            n_empty += 1
         close_all()
+    else:
+        print(f"  Exhausted all {len(TilePlan)} tiles. Good shards: {n_ok+n_skip}/{MAX_SHARDS}")
 else:
     # Parallel path — ThreadPoolExecutor.
-    # ERA5/SRTM are I/O-bound (HTTP + disk) so threading gives a real speedup.
-    # rasterio reads share _DS_CACHE (protected by _DS_LOCK) and evict at 64 handles.
-    # close_all() is called once at the end to avoid closing another thread's handle.
+    # Submit tiles in batches; stop submitting once MAX_SHARDS good tiles are collected.
     _safe_print(f"  Parallel mode: {args.workers} workers\n")
+    _submitted = 0
+    futures = {}
     with _TPE(max_workers=args.workers) as pool:
-        futures = {
-            pool.submit(_process_one_tile, i, tile): i
-            for i, tile in enumerate(TilePlan)
-        }
+        # Pre-fill the pool with 4× workers tasks to keep it busy
+        _batch = min(len(TilePlan), args.workers * 4)
+        for i in range(_batch):
+            futures[pool.submit(_process_one_tile, i, TilePlan[i])] = i
+        _submitted = _batch
+
         for fut in _ac(futures):
             try:
                 status = fut.result()
             except Exception as exc:
                 tile_i = futures[fut]
                 _safe_print(f"  [ERROR] tile {tile_i}: {exc}")
-                status = "skip"
+                status = "empty"
             if status in ("ok", "dry"):
                 n_ok += 1
             elif status == "skip":
                 n_skip += 1
+            elif status == "empty":
+                n_empty += 1
+
+            n_good = n_ok + n_skip
+            if n_good < MAX_SHARDS and _submitted < len(TilePlan):
+                # Submit next tile
+                futures[pool.submit(_process_one_tile, _submitted, TilePlan[_submitted])] = _submitted
+                _submitted += 1
     close_all()
 
 print()
 elapsed_total = time.time() - t_start_all
-print(f"  Tiles processed : {n_ok + n_skip + n_empty}")
+print(f"  Tiles attempted : {n_ok + n_skip + n_empty}")
 print(f"  Saved (new)     : {n_ok}")
 print(f"  Skipped (exist) : {n_skip}")
+print(f"  Skipped (empty) : {n_empty}  ← tiles with 100% NaN S2 (outside swath / all clouds)")
+print(f"  Good shards     : {n_ok + n_skip} / {MAX_SHARDS}")
 print(f"  Elapsed         : {elapsed_total:.1f}s")
 print("SECTION 8: ✓ Tile processing done\n")
 

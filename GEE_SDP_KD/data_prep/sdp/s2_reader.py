@@ -212,8 +212,8 @@ def s2_dekad_composite(
         d_off = (dt.date(int(date_str[:4]), int(date_str[4:6]), int(date_str[6:8])) - p0).days
 
         for prod_key, bands in prods.items():
-            # Need all 10 S2 bands at minimum
-            if not all(b in bands for b in S2_BANDS):
+            # Need at least 9/10 S2 bands (allows one corrupted/missing band file)
+            if sum(1 for b in S2_BANDS if b in bands) < 9:
                 continue
 
             # Read SCL (nearest-neighbour — do NOT bilinear-interpolate class codes)
