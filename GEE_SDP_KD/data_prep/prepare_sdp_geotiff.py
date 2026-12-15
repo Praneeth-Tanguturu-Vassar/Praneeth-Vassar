@@ -247,18 +247,26 @@ print("=" * 70)
 
 TilePlan = []  # list of dicts
 
-# Find one reference raster per granule (use B02.tif if available)
-granule_refs: dict = {}   # granule_key -> path of a reference band tif
+# Find one reference raster per MGRS tile (e.g. T43PGS, T44PKB).
+# The granule directory name includes the date (e.g. S2B_..._T43PGS_20250601),
+# so we extract the MGRS code to avoid creating 8M+ sub-tiles (one set per
+# date × tile instead of one set per unique tile footprint).
+import re as _re
+_MGRS_RE = _re.compile(r'T\d{2}[A-Z]{3}')   # e.g. T43PGS, T44PKB
+
+granule_refs: dict = {}   # MGRS_tile_code -> path of a reference band tif
 
 for date_str, prods in s2_idx.items():
     for granule_key, bands in prods.items():
-        if granule_key in granule_refs:
+        _m = _MGRS_RE.search(granule_key)
+        mgrs_key = _m.group() if _m else granule_key   # e.g. "T43PGS"
+        if mgrs_key in granule_refs:
             continue
-        ref_band = "B2" if "B2" in bands else next(iter(bands), None)
-        if ref_band and ref_band != "SCL":
-            granule_refs[granule_key] = bands[ref_band]
+        ref_band = "B2" if "B2" in bands else next((b for b in bands if b != "SCL"), None)
+        if ref_band:
+            granule_refs[mgrs_key] = bands[ref_band]
 
-print(f"  Unique S2 granules: {len(granule_refs)}")
+print(f"  Unique MGRS tiles : {len(granule_refs)}  ({sorted(granule_refs.keys())})")
 
 for granule_key, ref_path in sorted(granule_refs.items()):
     try:
@@ -411,28 +419,6 @@ def _process_one_tile(tile_num: int, tile: dict) -> str:
         wgs84_tf = _tf_from_bounds(_west, _south, _east, _north, W, H)
     else:
         wgs84_tf = blk_tf
-
-    # -- Diagnostic for first tile: confirm wgs84 bounds look sane --
-    if tile_num == 0:
-        _safe_print(f"    [diag] blk_tf  origin=({blk_tf.c:.1f}, {blk_tf.f:.1f})  "
-                    f"px=({blk_tf.a:.4f}, {blk_tf.e:.4f})")
-        _safe_print(f"    [diag] wgs84_tf origin=({wgs84_tf.c:.5f}, {wgs84_tf.f:.5f})  "
-                    f"px=({wgs84_tf.a:.7f}, {wgs84_tf.e:.7f})")
-        _safe_print(f"    [diag] bbox: lon=[{wgs84_tf.c:.4f}, {wgs84_tf.c+W*wgs84_tf.a:.4f}]  "
-                    f"lat=[{wgs84_tf.f+H*wgs84_tf.e:.4f}, {wgs84_tf.f:.4f}]")
-        # Test read_to_grid on the first available S2 band
-        _first_date = sorted(s2_idx.keys())[0] if s2_idx else None
-        if _first_date:
-            _first_prods = s2_idx[_first_date]
-            _first_gk    = next(iter(_first_prods))
-            _first_bands = _first_prods[_first_gk]
-            _test_band   = next((b for b in ["B2", "B3", "B4"] if b in _first_bands), None)
-            if _test_band:
-                from rasterio.enums import Resampling as _RS
-                from data_prep.sdp.file_io import read_to_grid as _r2g
-                _test = _r2g(_first_bands[_test_band], wgs84_tf, (H, W), _RS.nearest, src_nodata=0)
-                _safe_print(f"    [diag] read_to_grid test ({_first_date}/{_first_gk}/{_test_band}): "
-                            f"{'None (no overlap!)' if _test is None else f'shape={_test.shape} nan%={100*np.isnan(_test).mean():.1f}'}")
 
     year     = crop_years[0]
     slots_yr = plan_slots(year, start_month, n_months, passes=3) if year != _ref_year else slots

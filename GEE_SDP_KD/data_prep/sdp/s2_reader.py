@@ -226,6 +226,8 @@ def s2_dekad_composite(
             # Read all 10 S2 bands (nearest-neighbour to match GEE resampling)
             arr = np.full((10, H, W), np.nan, np.float32)
             for i, b in enumerate(S2_BANDS):
+                if b not in bands:
+                    continue   # band file missing (e.g. corrupted file was removed)
                 r = read_to_grid(bands[b], dst_tf, shape, Resampling.nearest, src_nodata=0)
                 if r is not None:
                     arr[i] = r
