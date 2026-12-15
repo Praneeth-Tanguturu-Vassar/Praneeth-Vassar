@@ -17,7 +17,7 @@ paths:
 
   # Directory containing NPZ training shards prepared by prepare_sdp_geotiff.py.
   # Each .npz must have keys: x (N,T,17), dw (N,T), latlon (N,2), months (N,T)
-  sdp_data_dir: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/output/sdp_shards_wc"
+  sdp_data_dir: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/output/sdp_shards_wc2"
 
   # Where training outputs (checkpoints, logs) are saved.
   run_dir: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/output/runs/kd_nandyal_a4000"
@@ -51,7 +51,7 @@ sdp:
 
   # Where the student NPZ shards are saved (input to kd_train.py student side).
   # Must match paths.sdp_data_dir above.
-  out_dir: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/output/sdp_shards_wc"
+  out_dir: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/output/sdp_shards_wc2"
 
   # Sub-tile size (pixels). Each S2 granule is split into NxN pixel blocks.
   # Each block → one NPZ shard with N = sub_tile_px^2 pixels.
@@ -72,7 +72,7 @@ sdp:
   # Download with: python scripts/export_worldcover.py --config configs/kd_sdp.yaml --out data/worldcover_nandyal.tif
   # If not set or file missing, falls back to NDVI-quartile stratification.
   # WorldCover class codes: 10=tree 20=shrub 30=grass 40=crop 50=built 60=bare 80=water 90=wetland
-  worldcover_path: "/media/vassarml/HDD/Praneeth/Praneeth-Vassar/GEE_SDP_KD/data/worldcover_nandyal.tif"
+  worldcover_path: "/media/vassarml/HDD/Praneeth/worldcover_nandyal.tif"
 
 
 # -----------------------------------------------------------------------------
