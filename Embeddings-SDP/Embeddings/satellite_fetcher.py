@@ -69,6 +69,9 @@ def build_tile_stack(
     terrain: Optional[Terrain],
     active: Dict[str, bool],
     ee=None,
+    *,
+    dst_tf=None,
+    dst_px: int = 0,
 ) -> np.ndarray:
     """
     Assemble the int16 array (P*P, NS*T + 2) from all active data sources.
@@ -85,17 +88,31 @@ def build_tile_stack(
         terrain  : Terrain instance (or None if SRTM is inactive).
         active   : {S1, S2, ERA5, SRTM, DYNAMIC_WORLD} → bool.
         ee       : Earth Engine module (only used when DYNAMIC_WORLD is active).
+        dst_tf   : Optional rasterio Affine transform. When set, used instead of
+                   tile.transform. Pass an extended transform for overlap reads.
+        dst_px   : Optional pixel size (width = height). When set, used instead of
+                   tile.tile_px. Pass tile_px + 2*overlap_px for overlap reads.
 
     Returns:
-        (P*P, NS*T + 2) int16 array.
+        (P*P, NS*T + 2) int16 array, where P = dst_px if given, else tile.tile_px.
     """
-    P = tile.tile_px
-    T = len(slots)
-    N = P * P
-    A = np.full((N, NS * T + 2), INT16_MISSING, np.int16)
+    P  = dst_px if dst_px else tile.tile_px
+    tf = dst_tf if dst_tf is not None else tile.transform
+    T  = len(slots)
+    N  = P * P
+    A  = np.full((N, NS * T + 2), INT16_MISSING, np.int16)
     p0 = dt.date.fromisoformat(slots[0]["start"])
     col = {s: i for i, s in enumerate(SLOT_SUFFIXES)}
-    lat, lon = tile.pixel_centers()
+
+    # Pixel centres derived from transform — works for both normal and extended grids.
+    # tf.a = +res, tf.e = -res, tf.c = x_origin, tf.f = y_origin (top edge)
+    _c   = np.arange(P)
+    _r   = np.arange(P)
+    _lon = tf.c + (_c + 0.5) * tf.a
+    _lat = tf.f + (_r + 0.5) * tf.e      # tf.e is negative → lat decreases downward
+    _la, _lo = np.meshgrid(_lat, _lon, indexing="ij")
+    lat, lon = _la.ravel(), _lo.ravel()
+
     era_cache: Dict[Tuple[int, int], np.ndarray] = {}
 
     for s in slots:
@@ -103,14 +120,14 @@ def build_tile_stack(
 
         # S2 —— per-pixel clearest observation in the dekad
         if active.get("S2", True) and s2_idx:
-            bands, doy = s2_dekad_composite(s2_idx, s, tile.transform, (P, P), p0)
+            bands, doy = s2_dekad_composite(s2_idx, s, tf, (P, P), p0)
             for i, name in enumerate(S2_BANDS):
                 A[:, base + col[name]] = _q(bands[i].ravel(), SCALE[name])
             A[:, base + col["DOY"]] = doy.ravel()
 
         # S1 —— median VV/VH over the dekad with 5×5 boxcar smoothing
         if active.get("S1", True) and s1_idx:
-            v = s1_dekad_composite(s1_idx, s, tile.transform, (P, P))
+            v = s1_dekad_composite(s1_idx, s, tf, (P, P))
             A[:, base + col["VV"]] = _q(v[0].ravel(), SCALE["VV"])
             A[:, base + col["VH"]] = _q(v[1].ravel(), SCALE["VH"])
 
@@ -136,7 +153,7 @@ def build_tile_stack(
     # SRTM —— elevation and slope, one value per pixel, constant across time
     if active.get("SRTM", True) and terrain is not None:
         try:
-            t = terrain.grid(tile.transform, (P, P))
+            t = terrain.grid(tf, (P, P))
             A[:, NS * T]     = _q(t[0].ravel(), SCALE["ELEV"])
             A[:, NS * T + 1] = _q(t[1].ravel(), SCALE["SLOPE"])
         except Exception as exc:

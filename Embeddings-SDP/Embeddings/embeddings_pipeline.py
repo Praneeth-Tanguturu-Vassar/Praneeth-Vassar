@@ -201,10 +201,16 @@ def _run_pass(
                 nxt += 1
 
             try:
-                tile, A, mask = f.result()
-                lat, lon = tile.pixel_centers()
+                tile, A, mask, lat, lon, ovlp = f.result()
                 emb, qual = _embed_with_retry(embedder, A, lat, lon, device)
                 del A
+
+                # Crop overlap border — keep only the central tile_px × tile_px pixels
+                if ovlp > 0:
+                    P     = tile.tile_px
+                    P_ext = P + 2 * ovlp
+                    emb  = emb.reshape(P_ext, P_ext, -1)[ovlp:ovlp+P, ovlp:ovlp+P, :].reshape(P*P, -1)
+                    qual = qual.reshape(P_ext, P_ext, -1)[ovlp:ovlp+P, ovlp:ovlp+P, :].reshape(P*P, -1)
 
                 if mask is not None:
                     emb[~mask] = np.nan
@@ -257,6 +263,7 @@ def generate_embeddings(encoder, device, config: dict, sources: dict) -> Path:
     budget_gb    = float(config.get("attention_budget_gb", 1.0))
     mask_to_aoi  = bool(config.get("mask_to_aoi", True))
     oom_wait_s   = float(config.get("oom_wait_max_seconds", 300.0))
+    ovlp         = int(config.get("tile_overlap_px", 0))
 
     output_dir.mkdir(parents=True, exist_ok=True)
     chips_dir = output_dir / "embeddings"
@@ -314,10 +321,38 @@ def generate_embeddings(encoder, device, config: dict, sources: dict) -> Path:
     print(f"[Embedding] tiles total {len(tiles)}, pending {len(pending)}")
 
     def prepare(t: Tile):
-        """Build the int16 tile stack (I/O-bound; runs in thread pool)."""
-        A    = SDF.build_tile_stack(t, slots, s2_idx, s1_idx, era5, terrain, active, ee)
+        """Build the int16 tile stack (I/O-bound; runs in thread pool).
+
+        When tile_overlap_px > 0 the read region is extended by *ovlp* pixels on
+        every side.  The encoder then sees real neighbours at tile edges (instead
+        of zero-padded ones), eliminating the hard seam lines between tiles.
+        The caller crops the central tile_px × tile_px block after encoding.
+        """
+        if ovlp > 0:
+            from rasterio.transform import Affine
+            # Extend the read window by *ovlp* pixels on each side.
+            ext_tf = Affine(t.res, 0.0,
+                            t.bounds[0] - ovlp * t.res,
+                            0.0, -t.res,
+                            t.bounds[3] + ovlp * t.res)
+            P_ext  = t.tile_px + 2 * ovlp
+            A      = SDF.build_tile_stack(t, slots, s2_idx, s1_idx, era5, terrain, active, ee,
+                                          dst_tf=ext_tf, dst_px=P_ext)
+            # Pixel centres for the extended grid (fed to the encoder as positional context)
+            _c   = np.arange(P_ext)
+            _r   = np.arange(P_ext)
+            _lon = ext_tf.c + (_c + 0.5) * ext_tf.a
+            _lat = ext_tf.f + (_r + 0.5) * ext_tf.e
+            _la, _lo = np.meshgrid(_lat, _lon, indexing="ij")
+            lat, lon = _la.ravel(), _lo.ravel()
+            ovlp_px  = ovlp
+        else:
+            A    = SDF.build_tile_stack(t, slots, s2_idx, s1_idx, era5, terrain, active, ee)
+            lat, lon = t.pixel_centers()
+            ovlp_px  = 0
+
         mask = aoi_mask(geom, t).ravel() if mask_to_aoi else None
-        return t, A, mask
+        return t, A, mask, lat, lon, ovlp_px
 
     # First pass — parallel tile preparation
     t0 = time.time()
