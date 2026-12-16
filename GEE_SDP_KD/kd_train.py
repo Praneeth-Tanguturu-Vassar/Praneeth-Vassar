@@ -702,7 +702,8 @@ print()
 
 # Noise trigger state — restore from checkpoint when resuming
 _noise_applied      = _resume_ck.get("noise_applied", False) if _resume_ck else False
-if args.no_noise:
+_no_noise_requested = args.no_noise   # user explicitly asked to block noise this run
+if _no_noise_requested:
     _noise_applied = True   # treat as already done → trigger never fires this run
 _last_eval_eff_rank = None
 
@@ -960,7 +961,8 @@ for epoch in range(start_epoch, TR["epochs"]):
              f"bt={float(np.mean(epoch_bt_vals)):.5f} | "
              f"curve={float(np.mean(epoch_cv_vals)):.5f} | "
              f"kd_w={kd_w:.3f} | lr={optimizer.param_groups[0]['lr']:.2e} | "
-             f"elapsed={elapsed:.1f}s | noise={'YES' if _noise_applied else 'no'} | "
+             f"elapsed={elapsed:.1f}s | "
+             f"noise={'skip' if _no_noise_requested else ('YES' if _noise_applied else 'no')} | "
              f"es={no_improve_count}/{_es_patience}")
     if is_best:
         _line += "  ← BEST"
