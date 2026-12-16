@@ -200,11 +200,17 @@ ap.add_argument("--resume",     action="store_true", help="Resume from last.pt c
 ap.add_argument("--max-shards", type=int, default=None,
                 help="Limit number of NPZ shard pairs loaded (overrides training.max_shards in config; "
                      "default from config: 150)")
+ap.add_argument("--epochs",     type=int, default=None,
+                help="Override training.epochs from config (e.g. 400 to extend a 100-epoch run)")
+ap.add_argument("--no-noise",   action="store_true",
+                help="Disable Gaussian noise injection for this run (treats noise as already applied)")
 args = ap.parse_args()
 
 print(f"  Config file : {args.config}")
 print(f"  Resume      : {args.resume}")
 print(f"  Max shards  : {args.max_shards or '(use training.max_shards from config)'}")
+print(f"  Epochs      : {args.epochs or '(from config)'}")
+print(f"  No noise    : {args.no_noise}")
 print("SECTION 2: ✓ Arguments parsed\n")
 
 
@@ -248,6 +254,11 @@ GEE_DATA_DIR = C.get("gee", {}).get("out_dir", "data/gee_shards")
 # CLI --max-shards wins over config training.max_shards (default 150)
 _cfg_max_shards   = TR.get("max_shards", 150)
 max_shards_to_use = args.max_shards if args.max_shards is not None else _cfg_max_shards
+
+# CLI --epochs overrides config training.epochs (use this to extend a run)
+if args.epochs is not None:
+    print(f"  [CLI] Overriding epochs: {TR['epochs']} → {args.epochs}")
+    TR["epochs"] = args.epochs
 
 print(f"  teacher_checkpoint : {P['teacher_checkpoint']}")
 print(f"  sdp_data_dir       : {P['sdp_data_dir']}")
@@ -602,6 +613,7 @@ print("="*70)
 start_epoch = 0
 best_loss   = float("inf")
 global_step = 0
+_resume_ck  = None   # holds the loaded checkpoint dict for noise/early-stop restore
 
 # Find the most recent sdp_last_*.pt checkpoint (sorted by epoch number in filename)
 _last_candidates = sorted(ckpt_dir.glob("sdp_last_e*.pt"))
@@ -621,6 +633,7 @@ if args.resume and last_ckpt is not None:
     start_epoch = ck["epoch"] + 1
     best_loss   = ck.get("best_loss", float("inf"))
     global_step = ck.get("global_step", 0)
+    _resume_ck  = ck
     print(f"  Resumed from epoch {ck['epoch']}, best_loss={best_loss:.6f}")
     print(f"  Continuing from epoch {start_epoch}")
 elif args.resume:
@@ -687,9 +700,15 @@ print(f"  Noise trigger  : epoch >= {NOISE['check_epoch']}, "
       f"min eff_rank delta = {NOISE['eff_rank_min_delta']}")
 print()
 
-# Noise trigger state
-_noise_applied      = False
+# Noise trigger state — restore from checkpoint when resuming
+_noise_applied      = _resume_ck.get("noise_applied", False) if _resume_ck else False
+if args.no_noise:
+    _noise_applied = True   # treat as already done → trigger never fires this run
 _last_eval_eff_rank = None
+
+# Early stopping state — restore from checkpoint when resuming
+no_improve_count = _resume_ck.get("no_improve_count", 0) if _resume_ck else 0
+_es_patience     = TR.get("early_stop_patience", 15)
 
 log_file = open(run_dir / "train_log.jsonl", "a")
 
@@ -864,7 +883,10 @@ for epoch in range(start_epoch, TR["epochs"]):
     print(f"     Global step    : {global_step}")
 
     if is_best:
-        best_loss = epoch_loss
+        best_loss        = epoch_loss
+        no_improve_count = 0
+    else:
+        no_improve_count += 1
 
     # ----- Per-epoch encoder quality evaluation -----
     ep_eval = None
@@ -938,7 +960,8 @@ for epoch in range(start_epoch, TR["epochs"]):
              f"bt={float(np.mean(epoch_bt_vals)):.5f} | "
              f"curve={float(np.mean(epoch_cv_vals)):.5f} | "
              f"kd_w={kd_w:.3f} | lr={optimizer.param_groups[0]['lr']:.2e} | "
-             f"elapsed={elapsed:.1f}s | noise={'YES' if _noise_applied else 'no'}")
+             f"elapsed={elapsed:.1f}s | noise={'YES' if _noise_applied else 'no'} | "
+             f"es={no_improve_count}/{_es_patience}")
     if is_best:
         _line += "  ← BEST"
     if ep_eval is not None:
@@ -960,6 +983,7 @@ for epoch in range(start_epoch, TR["epochs"]):
         "global_step":           global_step,
         "kd_weight":             kd_w,
         "noise_applied":         _noise_applied,
+        "no_improve_count":      no_improve_count,
         "max_sequence_length":   student.encoder.max_sequence_length,
         "config":                C,
     }
@@ -990,6 +1014,14 @@ for epoch in range(start_epoch, TR["epochs"]):
         for old in periodic[:-keep_last]:
             old.unlink()
             print(f"  Removed old checkpoint: {old.name}")
+
+    # ----- Early stopping -----
+    if no_improve_count >= _es_patience:
+        print(f"\n{'!'*70}")
+        print(f"  EARLY STOPPING — no improvement for {no_improve_count} consecutive epochs")
+        print(f"  Patience : {_es_patience}  |  Best loss : {best_loss:.6f}")
+        print(f"{'!'*70}")
+        break
 
 
 # =============================================================================
