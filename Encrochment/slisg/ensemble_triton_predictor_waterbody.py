@@ -49,7 +49,7 @@ class EnsemblePredictor:
         ]
         self.max_batch_size = 16
         try:
-            self.client = triton_client.InferenceServerClient(url="localhost:8000")
+            self.client = triton_client.InferenceServerClient(url="localhost:8000", network_timeout=300.0)
         except Exception as e:
             print(f'Unable to Connect to Triton {e}')
         self.input_name = "input_1"

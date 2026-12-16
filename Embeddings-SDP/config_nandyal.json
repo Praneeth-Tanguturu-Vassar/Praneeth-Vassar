@@ -14,8 +14,8 @@
     "shp_value":    "Nandyal",
 
     "tile_px":              512,
-    "workers":              2,
-    "attention_budget_gb":  1.0,
+    "workers":              4,
+    "attention_budget_gb":  12.0,
     "mask_to_aoi":          true,
     "oom_wait_max_seconds": 300,
 

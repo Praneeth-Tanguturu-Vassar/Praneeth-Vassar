@@ -200,16 +200,25 @@ ap.add_argument("--resume",     action="store_true", help="Resume from last.pt c
 ap.add_argument("--max-shards", type=int, default=None,
                 help="Limit number of NPZ shard pairs loaded (overrides training.max_shards in config; "
                      "default from config: 150)")
-ap.add_argument("--epochs",     type=int, default=None,
+ap.add_argument("--epochs",       type=int, default=None,
                 help="Override training.epochs from config (e.g. 400 to extend a 100-epoch run)")
-ap.add_argument("--no-noise",   action="store_true",
+ap.add_argument("--no-noise",     action="store_true",
                 help="Disable Gaussian noise injection for this run (treats noise as already applied)")
+ap.add_argument("--resume-best",  action="store_true",
+                help="Resume from best checkpoint (sdp_best_e*.pt) instead of last (sdp_last_e*.pt)")
+ap.add_argument("--reset-noise",  action="store_true",
+                help="Reset noise trigger so it can fire again even if it already fired before")
+ap.add_argument("--patience",     type=int, default=None,
+                help="Override early stopping patience (default from config: 15)")
 args = ap.parse_args()
 
-print(f"  Config file : {args.config}")
-print(f"  Resume      : {args.resume}")
-print(f"  Max shards  : {args.max_shards or '(use training.max_shards from config)'}")
-print(f"  Epochs      : {args.epochs or '(from config)'}")
+print(f"  Config file  : {args.config}")
+print(f"  Resume       : {args.resume}")
+print(f"  Resume best  : {args.resume_best}")
+print(f"  Max shards   : {args.max_shards or '(use training.max_shards from config)'}")
+print(f"  Epochs       : {args.epochs or '(from config)'}")
+print(f"  Reset noise  : {args.reset_noise}")
+print(f"  Patience     : {args.patience or '(from config: 15)'}")
 print(f"  No noise    : {args.no_noise}")
 print("SECTION 2: ✓ Arguments parsed\n")
 
@@ -615,11 +624,16 @@ best_loss   = float("inf")
 global_step = 0
 _resume_ck  = None   # holds the loaded checkpoint dict for noise/early-stop restore
 
-# Find the most recent sdp_last_*.pt checkpoint (sorted by epoch number in filename)
-_last_candidates = sorted(ckpt_dir.glob("sdp_last_e*.pt"))
-last_ckpt = _last_candidates[-1] if _last_candidates else None
+# Find the checkpoint to resume from
+if args.resume_best:
+    _best_candidates = sorted(ckpt_dir.glob("sdp_best_e*.pt"))
+    last_ckpt = _best_candidates[-1] if _best_candidates else None
+    print(f"  --resume-best: looking for sdp_best_e*.pt → {last_ckpt or 'not found'}")
+else:
+    _last_candidates = sorted(ckpt_dir.glob("sdp_last_e*.pt"))
+    last_ckpt = _last_candidates[-1] if _last_candidates else None
 
-if args.resume and last_ckpt is not None:
+if (args.resume or args.resume_best) and last_ckpt is not None:
     print(f"  Resuming from: {last_ckpt}")
     ck = torch.load(last_ckpt, map_location="cpu", weights_only=False)
     student.encoder.load_state_dict(ck["student"])
@@ -636,8 +650,8 @@ if args.resume and last_ckpt is not None:
     _resume_ck  = ck
     print(f"  Resumed from epoch {ck['epoch']}, best_loss={best_loss:.6f}")
     print(f"  Continuing from epoch {start_epoch}")
-elif args.resume:
-    print(f"  --resume set but no sdp_last_e*.pt found in {ckpt_dir}")
+elif args.resume or args.resume_best:
+    print(f"  --resume/--resume-best set but no checkpoint found in {ckpt_dir}")
     print(f"  Starting fresh from epoch 0")
 else:
     print(f"  Fresh training start (no --resume)")
@@ -703,13 +717,20 @@ print()
 # Noise trigger state — restore from checkpoint when resuming
 _noise_applied      = _resume_ck.get("noise_applied", False) if _resume_ck else False
 _no_noise_requested = args.no_noise   # user explicitly asked to block noise this run
-if _no_noise_requested:
+if args.reset_noise:
+    _noise_applied = False  # allow noise to fire again even if it already fired before
+    print("  [--reset-noise] Noise trigger reset → can fire again this run")
+elif _no_noise_requested:
     _noise_applied = True   # treat as already done → trigger never fires this run
 _last_eval_eff_rank = None
 
 # Early stopping state — restore from checkpoint when resuming
-no_improve_count = _resume_ck.get("no_improve_count", 0) if _resume_ck else 0
-_es_patience     = TR.get("early_stop_patience", 15)
+# --resume-best resets the counter (fresh start from best weights)
+no_improve_count = 0 if args.resume_best else (
+    _resume_ck.get("no_improve_count", 0) if _resume_ck else 0
+)
+_es_patience = args.patience if args.patience is not None else TR.get("early_stop_patience", 15)
+print(f"  Early stopping patience : {_es_patience} epochs")
 
 log_file = open(run_dir / "train_log.jsonl", "a")
 
