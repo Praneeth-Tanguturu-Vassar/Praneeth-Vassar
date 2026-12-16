@@ -115,7 +115,7 @@ class PairedPixelDataset(Dataset):
         # --- Load all pairs into memory ---
         sdp_xs, sdp_dws, sdp_bms = [], [], []
         gee_xs, gee_dws, gee_bms = [], [], []
-        latlons, monthss = [], []
+        latlons, monthss, gee_monthss = [], [], []
         T_ref = None
         n_total = 0
 
@@ -221,6 +221,7 @@ class PairedPixelDataset(Dataset):
             gee_bms.append(gee_bm)
             latlons.append(sdp_ll)
             monthss.append(sdp_mo)
+            gee_monthss.append(gee_mo)
             n_total += M
 
             if verbose:
@@ -239,8 +240,9 @@ class PairedPixelDataset(Dataset):
         self.gee_x    = np.concatenate(gee_xs,  axis=0)
         self.gee_dw   = np.concatenate(gee_dws, axis=0)
         self.gee_bm   = np.concatenate(gee_bms, axis=0)
-        self.latlon   = np.concatenate(latlons, axis=0)   # (N, 2)
-        self.months   = np.concatenate(monthss, axis=0)   # (N, T)
+        self.latlon      = np.concatenate(latlons,     axis=0)   # (N, 2)
+        self.months      = np.concatenate(monthss,     axis=0)   # (N, T) SDP months
+        self.gee_months  = np.concatenate(gee_monthss, axis=0)   # (N, T) GEE months (actual DOY)
         self.T        = T_ref
         self.N        = len(self.sdp_x)
 
@@ -269,8 +271,9 @@ class PairedPixelDataset(Dataset):
             "gee_dw":        torch.from_numpy(self.gee_dw[idx]),
             "gee_band_mask": torch.from_numpy(self.gee_bm[idx]),
             # Shared metadata
-            "latlon":        torch.from_numpy(self.latlon[idx]),   # (2,)
-            "months":        torch.from_numpy(self.months[idx]),   # (T,)
+            "latlon":        torch.from_numpy(self.latlon[idx]),       # (2,)
+            "months":        torch.from_numpy(self.months[idx]),       # (T,) SDP months
+            "gee_months":    torch.from_numpy(self.gee_months[idx]),   # (T,) GEE months
         }
 
 

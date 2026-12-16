@@ -6,7 +6,7 @@ SOURCE: Ported from geo_emb_sdp_pipeline/Embeddings_v2/Embeddings/SatelliteDataF
         adapted to the SDP directory structure (year/month/day/granule).
 
 Cloud masking — SCL-based (instead of Cloud Score+ used in GEE):
-    Reject: SCL classes {8,9}            (cloud medium/high probability)
+    Reject: SCL classes {3,8,9,10}       (cloud shadow, cloud medium/high probability, thin cirrus)
     Good:   SCL classes {4,5,6}         (vegetation, bare soil, water)
     OK:     SCL classes {0,1,2,3,7,10,11} (all others — medium priority, used if no Good obs)
     For equal SCL rank, lowest B2 (blue reflectance) wins (haze/cloud-edge tiebreaker).
@@ -41,7 +41,7 @@ from data_prep.sdp.file_io import read_to_grid
 # ---------------------------------------------------------------------------
 
 # SCL class sets (Sentinel-2 Scene Classification Layer)
-SCL_REJECT = frozenset({8, 9})                  # cloud medium/high probability only
+SCL_REJECT = frozenset({3, 8, 9, 10})           # cloud shadow, cloud med/high prob, thin cirrus
 SCL_GOOD   = frozenset({4, 5, 6})               # vegetation, bare soil, water (best observations)
 
 # Products from baseline ≥ 04.00 (25 Jan 2022 onwards) have +1000 BOA offset

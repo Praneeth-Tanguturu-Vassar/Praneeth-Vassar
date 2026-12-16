@@ -650,19 +650,21 @@ def _process_one_tile(tile_num: int, tile: dict) -> str:
 
     latlon = np.stack([lat, lon], axis=1)   # (N, 2)
 
-    # --- Remove NaN pixels: keep only pixels that have S2 data in at least one timestep ---
-    # Instead of skipping the whole tile when S2 is sparse, we filter out the NaN
-    # pixels and write only the valid ones. A tile with 70% NaN still contributes
-    # ~1,200 valid pixels rather than being discarded entirely.
-    s2_valid  = ~np.isnan(x[:, :, 2:12]).all(-1).all(-1)   # (N,) True where pixel has any S2
-    n_valid   = int(s2_valid.sum())
-    n_removed = N - n_valid
+    # --- Remove low-quality pixels: drop any pixel where >85% of S2 timesteps are NaN ---
+    # A timestep is "valid" if at least one of the 10 S2 bands is non-NaN.
+    # Pixels with <15% valid S2 timesteps have too little optical signal to train on.
+    # S1 + ERA5 + SRTM (overridden from GEE) still provide signal even when S2 is NaN,
+    # but keeping near-all-NaN S2 pixels confuses the KD loss with degenerate embeddings.
+    S2_NAN_THRESH  = 0.85   # drop pixel if more than this fraction of its S2 timesteps are NaN
+    s2_valid_per_t = np.isfinite(x[:, :, 2:12]).any(-1)      # (N, T) — True if any S2 band valid
+    s2_nan_frac    = 1.0 - s2_valid_per_t.mean(-1)           # (N,)   — fraction of NaN timesteps
+    s2_valid       = s2_nan_frac <= S2_NAN_THRESH             # (N,)   — True = pixel passes
+    n_valid        = int(s2_valid.sum())
+    n_removed      = N - n_valid
 
-    # Skip only if >95% of pixels are NaN in S2 (barely any usable signal)
-    S2_MAX_NAN_PCT = 0.95
-    if n_valid / N < (1.0 - S2_MAX_NAN_PCT):
+    if n_valid == 0:
         _safe_print(f"  [{tile_num+1}] [EMPTY] {tile_id}: "
-                    f"S2 {100*(1 - n_valid/N):.0f}% NaN > {S2_MAX_NAN_PCT:.0%} → skipping")
+                    f"all {N} pixels have >85% NaN S2 timesteps → skipping shard")
         return "empty"
 
     # Filter to valid pixels first
@@ -854,7 +856,7 @@ print(f"  Mode            : {'REPROCESS (target 80)' if args.reprocess else 'NOR
 print(f"  Tiles attempted : {n_ok + n_skip + n_empty}")
 print(f"  Saved (new)     : {n_ok}")
 print(f"  Skipped (valid) : {n_skip}  ← existing NPZ passed corruption check")
-print(f"  Skipped (empty) : {n_empty}  ← S2 >95% NaN (outside swath / all clouds)")
+print(f"  Skipped (empty) : {n_empty}  ← all pixels >85% S2 NaN (outside swath / heavy clouds)")
 print(f"  Good shards     : {n_ok + n_skip} / {MAX_SHARDS}")
 print(f"  Elapsed         : {elapsed_total:.1f}s")
 print("SECTION 8: ✓ Tile processing done\n")

@@ -73,7 +73,7 @@ print("SECTION 1: ✓ All imports successful\n")
 # =============================================================================
 # HELPER: evaluate_encoder
 # =============================================================================
-def evaluate_encoder(model, dataloader, device, max_pixels=5000):
+def evaluate_encoder(model, dataloader, device, max_pixels=5000, use_gee=False):
     """
     Pass up to max_pixels through model, collect 128-d embeddings,
     use Dynamic World majority class as a proxy label, and return
@@ -94,6 +94,11 @@ def evaluate_encoder(model, dataloader, device, max_pixels=5000):
         mean_norm  mean L2 norm of the embeddings
                    watch for collapse toward 0
 
+    Args:
+        use_gee    If True, feed GEE-preprocessed data (gee_x/gee_dw/gee_months/gee_band_mask)
+                   instead of SDP data. Use True when evaluating the teacher, which was trained
+                   on GEE data and produces better embeddings on GEE inputs.
+
     Sets model to eval() for the duration.
     Caller must restore train() if needed (e.g. student.encoder.train()).
     """
@@ -105,11 +110,17 @@ def evaluate_encoder(model, dataloader, device, max_pixels=5000):
         for batch in dataloader:
             if n_collected >= max_pixels:
                 break
-            x         = batch["x"].to(device)
-            dw        = batch["dw"].to(device)
+            if use_gee:
+                x         = batch["gee_x"].to(device)
+                dw        = batch["gee_dw"].to(device)
+                months    = batch["gee_months"].to(device)
+                band_mask = batch["gee_band_mask"].to(device)
+            else:
+                x         = batch["x"].to(device)
+                dw        = batch["dw"].to(device)
+                months    = batch["months"].to(device)
+                band_mask = batch["band_mask"].to(device)
             latlon    = batch["latlon"].to(device)
-            months    = batch["months"].to(device)
-            band_mask = batch["band_mask"].to(device)
 
             emb = model(x, dw, latlon, months, band_mask)   # (B, 128)
             all_emb.append(emb.cpu().numpy())
@@ -675,7 +686,7 @@ print(f"  Max pixels per eval  : {eval_max_pixels}  (logging.eval_max_pixels)")
 
 if eval_every > 0:
     t_eval = time.time()
-    base_eval = evaluate_encoder(teacher, train_loader, DEVICE, max_pixels=eval_max_pixels)
+    base_eval = evaluate_encoder(teacher, train_loader, DEVICE, max_pixels=eval_max_pixels, use_gee=True)
     print(f"\n  ── Teacher Baseline ──────────────────────────────────")
     print(f"     n_pixels  : {base_eval['n_pixels']:,}")
     print(f"     eff_rank  : {base_eval['eff_rank']}  "
@@ -785,6 +796,7 @@ for epoch in range(start_epoch, TR["epochs"]):
         gee_x      = batch["gee_x"].to(DEVICE)             # (B, T, 17)
         gee_bm     = batch["gee_band_mask"].to(DEVICE)     # (B, T, 17)
         gee_dw     = batch["gee_dw"].to(DEVICE)            # (B, T)
+        gee_months = batch["gee_months"].to(DEVICE)        # (B, T) actual GEE acquisition DOY
 
         a_x        = ssl["a_x"].to(DEVICE)
         a_bm       = ssl["a_band_mask"].to(DEVICE)
@@ -806,7 +818,7 @@ for epoch in range(start_epoch, TR["epochs"]):
         # loss bridges: student learns to embed SDP data like the teacher embeds GEE.
         # =================================================================
         with torch.no_grad():
-            teacher_emb = teacher(gee_x, gee_dw, latlon, months, gee_bm)  # (B,128)
+            teacher_emb = teacher(gee_x, gee_dw, latlon, gee_months, gee_bm)  # (B,128)
 
         # Student full-sequence embedding (for KD + Curve)
         student_emb = student(full_x, full_dw, latlon, months, full_bm)      # (B,128)
