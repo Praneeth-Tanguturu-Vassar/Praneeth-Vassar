@@ -126,8 +126,8 @@ loss_weights:
   mae:       1.0    # MAE reconstruction loss weight
   bt:        0.5    # Barlow Twins loss weight
   curve:     0.2    # Curve (phenology) loss weight
-  kd_start:  1.0    # KD loss weight at epoch 0
-  kd_end:    0.1    # KD loss weight at final epoch (cosine decay)
+  kd_start:  2.0    # KD loss weight at epoch 0 (increased to push cosine similarity higher)
+  kd_end:    0.5    # KD loss weight at final epoch (cosine decay; was 0.1)
 
 
 # -----------------------------------------------------------------------------

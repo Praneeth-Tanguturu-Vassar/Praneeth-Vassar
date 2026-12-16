@@ -110,11 +110,14 @@ ap.add_argument("--reprocess", action="store_true", help="Overwrite already-fini
 ap.add_argument("--s2-root",   default=None,        help="Override sdp.s2_root from config")
 ap.add_argument("--s1-root",   default=None,        help="Override sdp.s1_root from config")
 ap.add_argument("--out-dir",   default=None,        help="Override sdp.out_dir from config")
-ap.add_argument("--workers",   type=int, default=4,
+ap.add_argument("--workers",    type=int, default=4,
                 help="Parallel tile-processing workers (default: 4). "
                      "Values > 1 use ThreadPoolExecutor; each worker "
                      "gets its own ERA5/SRTM connection. "
                      "Recommended: half the CPU core count (e.g. 4 on 8-core).")
+ap.add_argument("--max-shards", type=int, default=None,
+                help="Stop after writing this many good shards "
+                     "(overrides hardcoded 120 normal / 80 reprocess).")
 args = ap.parse_args()
 
 print(f"  Config    : {args.config}")
@@ -349,7 +352,8 @@ for granule_key, ref_path in sorted(granule_refs.items()):
             ))
 
 # --reprocess targets 80 shards (refresh existing set); normal run targets 120 (build fresh set)
-MAX_SHARDS       = 80 if args.reprocess else 120
+# CLI --max-shards overrides both defaults
+MAX_SHARDS       = args.max_shards if args.max_shards is not None else (80 if args.reprocess else 120)
 PIXELS_PER_SHARD = 1024  # pixels randomly sampled per shard (hardcoded)
 
 # WorldCover class codes → target pixel count per shard.
