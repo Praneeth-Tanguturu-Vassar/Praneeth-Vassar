@@ -142,6 +142,7 @@ class Era5Land:
                 start_date=a.isoformat(),
                 end_date=b.isoformat(),
                 daily="precipitation_sum,temperature_2m_mean",
+                models="era5_land",
                 timezone="GMT",
             ))
             # API may return a dict (single location) or list

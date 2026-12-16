@@ -7,7 +7,7 @@
     "n_months":     5,
     "output_dir":   "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/output",
     "cache_dir":    "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal",
-    "weights_path": "/media/vassarml/HDD/Praneeth/Weights/best.pt",
+    "weights_path": "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/output/runs/kd_nandyal_a4000/checkpoints/sdp_best_e0088.pt",
 
     "geojson":      "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/shape_files/AP/AP.shp",
     "shp_column":   "district_n",
