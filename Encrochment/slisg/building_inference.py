@@ -67,6 +67,7 @@ gdal.UseExceptions()
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from ensemble_triton_predictor_waterbody import EnsemblePredictor   # predictor class
+from ensemble_triton_with_waterbody import vectorize_buildings       # raster → shapefile
 
 
 def _is_valid_tif(path):
@@ -594,6 +595,7 @@ def process_with_downsampling(input_tif, dir_with_ds, config_path, band_order="B
         veg_tif  = os.path.join(method_dir, f"{base}_vegetation.tif")
         combined = os.path.join(method_dir, f"{base}_combined.tif")
         sieved   = os.path.join(method_dir, f"{base}_combined_sieved.tif")
+        shp      = os.path.join(method_dir, f"{base}_buildings.shp")
 
         if _is_valid_tif(combined):
             print(f"\n  [skip] combined output already exists and is valid: {combined}")
@@ -617,9 +619,14 @@ def process_with_downsampling(input_tif, dir_with_ds, config_path, band_order="B
         print(f"\n  -- Sieve --")
         sieve_combined(combined, sieved)
 
+        print(f"\n  -- Vectorize Buildings --")
+        n_buildings = vectorize_buildings(sieved, shp, building_class=1, min_area=0)
+        print(f"  Buildings vectorized : {n_buildings}  →  {shp}")
+
         result[f"ds_{folder_name}_rgbn"]     = pre
         result[f"ds_{folder_name}_combined"] = combined
         result[f"ds_{folder_name}_sieved"]   = sieved
+        result[f"ds_{folder_name}_shp"]      = shp
 
     return result
 
@@ -725,14 +732,12 @@ def main():
         print(f"  {os.path.basename(f)}")
 
     # ── Create output subfolders ──────────────────────────────────────────────
-    dir_with_ds    = os.path.join(args.output_dir, "with_downsampling")
-    dir_without_ds = os.path.join(args.output_dir, "without_downsampling")
-    os.makedirs(dir_with_ds,    exist_ok=True)
-    os.makedirs(dir_without_ds, exist_ok=True)
+    dir_with_ds = os.path.join(args.output_dir, "with_downsampling")
+    os.makedirs(dir_with_ds, exist_ok=True)
 
     print(f"\nOutput folders:")
     print(f"  with_downsampling/    → {dir_with_ds}")
-    print(f"  without_downsampling/ → {dir_without_ds}")
+    print(f"  without_downsampling/ → DISABLED")
 
     # ── Ensure Triton server is running before touching any TIF ───────────────
     print(f"\n{'=' * 60}")
@@ -789,6 +794,8 @@ def main():
             print(f"    combined : {r['ds_nearest_combined']}")
         if 'ds_nearest_sieved' in r:
             print(f"    sieved   : {r['ds_nearest_sieved']}")
+        if 'ds_nearest_shp' in r:
+            print(f"    shapefile: {r['ds_nearest_shp']}")
     print(f"\nAll outputs saved under: {args.output_dir}")
 
 
