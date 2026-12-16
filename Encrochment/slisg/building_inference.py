@@ -410,8 +410,7 @@ def run_inference(preprocessed_path, output_tif_path, config_path, model_key='bu
 
             outputs  = [triton_client.InferRequestedOutput(model_info['output_name'])]
             response = predictor.client.infer(
-                        model_info['model_name'], inputs, outputs=outputs,
-                        client_timeout=300)   # 300s — first tile triggers GPU warm-up
+                        model_info['model_name'], inputs, outputs=outputs)
 
             aug_preds.extend(response.as_numpy(model_info['output_name']))
             # each element shape: (256, 256, 1)
