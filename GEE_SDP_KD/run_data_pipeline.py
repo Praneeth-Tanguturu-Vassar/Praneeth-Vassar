@@ -45,6 +45,8 @@ ap.add_argument("--dry-run",     action="store_true",
                 help="Pass --dry-run to SDP preparation (no NPZ written)")
 ap.add_argument("--poll-sec",    type=float, default=5.0,
                 help="Seconds between SDP shard directory scans (default: 5)")
+ap.add_argument("--max-shards",  type=int,   default=None,
+                help="Max SDP shards to build, e.g. 300 (passed to prepare_sdp_geotiff.py)")
 args = ap.parse_args()
 
 # =============================================================================
@@ -272,6 +274,8 @@ sdp_cmd = [
 ]
 if args.dry_run:
     sdp_cmd.append("--dry-run")
+if args.max_shards is not None:
+    sdp_cmd += ["--max-shards", str(args.max_shards)]
 
 print("[Pipeline] Starting SDP preparation:")
 print(f"  {' '.join(sdp_cmd)}\n")
