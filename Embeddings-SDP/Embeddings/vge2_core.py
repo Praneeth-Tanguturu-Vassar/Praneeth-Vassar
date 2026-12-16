@@ -166,17 +166,28 @@ class Encoder(nn.Module):
 
 
 def load_encoder(path: str, device: torch.device, min_seq: int = 36) -> Encoder:
-    """Load the encoder half of a checkpoint. Accepts {'backbone': sd, 'max_sequence_length': n}
-    (seasonal training output), {'model': sd}, {'state_dict': sd} or a flat state dict."""
+    """Load the encoder half of a checkpoint.
+
+    Supported formats:
+      {'backbone': sd, 'max_sequence_length': n}  — seasonal training output
+      {'student': sd, 'max_sequence_length': n}   — KD training output (student = encoder)
+      {'model': sd} / {'state_dict': sd}           — standard wrappers
+      flat state dict with 'encoder.*' keys
+    """
     ck = torch.load(path, map_location="cpu", weights_only=False)
     msl = 36
     if isinstance(ck, dict) and "backbone" in ck:
         msl = int(ck.get("max_sequence_length", 36))
         ck = ck["backbone"]
-    ck = ck.get("model", ck.get("state_dict", ck))
-    sd = {k[len("encoder."):]: v for k, v in ck.items() if k.startswith("encoder.")}
-    if not sd:
-        raise ValueError(f"{path}: no encoder weights found (expected keys starting with 'encoder.')")
+    # KD checkpoint: encoder stored under 'student' key (bare state dict, no 'encoder.' prefix)
+    if isinstance(ck, dict) and "student" in ck:
+        msl = int(ck.get("max_sequence_length", msl))
+        sd = dict(ck["student"])
+    else:
+        ck = ck.get("model", ck.get("state_dict", ck))
+        sd = {k[len("encoder."):]: v for k, v in ck.items() if k.startswith("encoder.")}
+        if not sd:
+            raise ValueError(f"{path}: no encoder weights found (expected keys starting with 'encoder.')")
     mlp_hidden = int(sd["blocks.0.mlp.fc1.weight"].shape[0])
     enc = Encoder(max_sequence_length=max(msl, min_seq, 36), mlp_hidden=mlp_hidden)
     stored_pos = sd.pop("pos_embed", None)
