@@ -243,44 +243,46 @@ def ensure_triton_running():
 # ─────────────────────────────────────────────────────────────────────────────
 def preprocess_raster(input_path, output_path, downsample=True, resample_alg="average", band_order="BGRN"):
     """
-    Optionally reorder bands BGRN → RGBN (skipped when band_order='RGBN') and
-    optionally resample to exactly 0.5m.
+    Reorder/pad bands to RGBN and optionally resample to exactly 0.5m.
 
-    Two-step GDAL pipeline:
-      Step 1 — gdal.Translate : reorder bands  BGRN → RGBN
-                                 written to GDAL in-memory filesystem (/vsimem/)
-                                 so no temp file is written to disk
-      Step 2 — gdal.Warp      : resample to exactly TARGET_RES (0.5m) in map units
-                                 uses -tr 0.5 0.5 equivalent which forces the output
-                                 pixel size to exactly 0.5m × 0.5m in metres
-                                 NOT computed from pixel ratios (avoids the 0.45 issue)
-
-    Why gdalwarp instead of rasterio out_shape?
-      rasterio computes output dimensions from a scale factor:
-        out_w = int(round(16384 × 0.30)) = 4915
-        actual pixel size = 0.15 × (16384/4915) = 0.50006m  ← not exactly 0.5m
-      gdal.Warp with xRes=0.5, yRes=0.5 enforces the pixel size in map units:
-        output extent stays the same, pixel size is locked to exactly 0.5m × 0.5m
+    Supported band_order values:
+      'BGRN' (default) : 4-band input, B=1 G=2 R=3 N=4 → reordered to RGBN
+      'RGBN'           : 4-band input, already RGBN → no reorder
+      'RGB'            : 3-band input, R=1 G=2 B=3  → R band duplicated as dummy NIR (band 4)
+      'BGR'            : 3-band input, B=1 G=2 R=3  → reordered to RGB + R as dummy NIR
 
     Why 4 bands in output?
       EnsemblePredictor._create_tile_generator() reads exactly 4 bands.
-      normalize_tile() processes bands 0,1,2 (R,G,B) and skips band 3 (NIR).
+      normalize_tile() processes bands 0,1,2 (R,G,B) and skips band 3 (NIR),
+      so the dummy NIR band does not affect building detection results.
     """
-    ds_in = gdal.Open(input_path)
+    ds_in   = gdal.Open(input_path)
     src_res = ds_in.GetGeoTransform()[1]   # pixel width in map units (metres)
     src_w   = ds_in.RasterXSize
     src_h   = ds_in.RasterYSize
+    n_bands = ds_in.RasterCount
     ds_in   = None                         # close dataset
 
-    print(f"  Input  : {src_w} × {src_h} px  |  {src_res:.4f} m/px  |  band order {band_order}")
+    print(f"  Input  : {src_w} × {src_h} px  |  {src_res:.4f} m/px  |  {n_bands} bands  |  band order {band_order}")
 
-    # ── Step 1: Band reorder (only if input is BGRN) ──────────────────────────
+    # ── Step 1: Band reorder / pad to 4 bands ────────────────────────────────
     mem_path = "/vsimem/temp_rgbn.tif"
 
     if band_order == "BGRN":
-        band_list = [SRC_RED, SRC_GREEN, SRC_BLUE, SRC_NIR]  # 3,2,1,4 → RGBN
+        # 4-band: B=1 G=2 R=3 N=4 → RGBN
+        band_list = [SRC_RED, SRC_GREEN, SRC_BLUE, SRC_NIR]  # 3,2,1,4
+    elif band_order == "RGBN":
+        # 4-band: already RGBN, no reorder
+        band_list = [1, 2, 3, 4]
+    elif band_order == "RGB":
+        # 3-band: R=1 G=2 B=3 → keep order, duplicate R as dummy NIR
+        band_list = [1, 2, 3, 1]
+    elif band_order == "BGR":
+        # 3-band: B=1 G=2 R=3 → reorder to RGB, duplicate R as dummy NIR
+        band_list = [3, 2, 1, 3]
     else:
-        band_list = [1, 2, 3, 4]                              # already RGBN, no reorder
+        raise ValueError(f"Unknown band_order '{band_order}'. "
+                         "Choose from: BGRN, RGBN, RGB, BGR")
 
     gdal.Translate(
         mem_path,
@@ -672,12 +674,12 @@ def main():
     )
     parser.add_argument(
         '--input_dir',
-        default="/media/vassarml/combined/Praneeth/Assam/HRSI_15CM_KAMRUP(M)",
-        help='Folder containing input BGRN TIF files'
+        default="/media/vassarml/combined/Praneeth/IN/Assam/No_1__bhathipara/google_imagery_data/BEKELI",
+        help='Folder containing input TIF files'
     )
     parser.add_argument(
         '--output_dir',
-        default="/media/vassarml/combined/Praneeth/Assam/output",
+        default="/media/vassarml/combined/Praneeth/IN/Assam/No_1__bhathipara/building_detection_using_slesgi_model",
         help='Root output folder — subfolders with_downsampling/ and without_downsampling/ will be created inside'
     )
     parser.add_argument(
@@ -687,9 +689,15 @@ def main():
     )
     parser.add_argument(
         '--band_order',
-        choices=['BGRN', 'RGBN'],
+        choices=['BGRN', 'RGBN', 'RGB', 'BGR'],
         default='BGRN',
-        help='Input band order: BGRN (default, reorders to RGBN) or RGBN (already correct, no reorder)'
+        help=(
+            'Input band order: '
+            'BGRN (default, 4-band, reorders to RGBN) | '
+            'RGBN (4-band, already correct) | '
+            'RGB (3-band, R=1 G=2 B=3, dummy NIR added) | '
+            'BGR (3-band, B=1 G=2 R=3, reordered + dummy NIR added)'
+        )
     )
     args = parser.parse_args()
 
