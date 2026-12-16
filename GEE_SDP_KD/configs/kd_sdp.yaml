@@ -17,10 +17,10 @@ paths:
 
   # Directory containing NPZ training shards prepared by prepare_sdp_geotiff.py.
   # Each .npz must have keys: x (N,T,17), dw (N,T), latlon (N,2), months (N,T)
-  sdp_data_dir: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/output/sdp_shards_wc2"
+  sdp_data_dir: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/outputV2/sdp_shards"
 
   # Where training outputs (checkpoints, logs) are saved.
-  run_dir: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/output/runs/kd_nandyal_a4000"
+  run_dir: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/outputV2/runs/kd_nandyal_a4000"
 
 
 # -----------------------------------------------------------------------------
@@ -29,7 +29,7 @@ paths:
 # climate/terrain values come from the SAME source (reduces domain gap).
 # -----------------------------------------------------------------------------
 cache:
-  dir: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/output/shared_cache"
+  dir: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/outputV2/shared_cache"
   # ERA5 → .../output/shared_cache/era5/
   # SRTM → .../output/shared_cache/srtm/
 
@@ -51,7 +51,7 @@ sdp:
 
   # Where the student NPZ shards are saved (input to kd_train.py student side).
   # Must match paths.sdp_data_dir above.
-  out_dir: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/output/sdp_shards_wc2"
+  out_dir: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/outputV2/sdp_shards"
 
   # Sub-tile size (pixels). Each S2 granule is split into NxN pixel blocks.
   # Each block → one NPZ shard with N = sub_tile_px^2 pixels.
@@ -67,6 +67,12 @@ sdp:
 
   # District / region name written into the NPZ metadata (optional).
   district: "nandyal"
+
+  # Skip fetching ERA5 and SRTM from Open-Meteo / AWS Terrarium during SDP shard prep.
+  # ERA5 (bands 12-13) and SRTM (bands 14-15) are overridden from GEE shards at
+  # training time (paired_store.py), so fetching them here is wasted work.
+  # Bands 12-15 will be NaN in SDP shards — this is intentional and expected.
+  skip_era5_srtm: true
 
   # ESA WorldCover v200 GeoTIFF for stratified pixel sampling.
   # Download with: python scripts/export_worldcover.py --config configs/kd_sdp.yaml --out data/worldcover_nandyal.tif
@@ -86,7 +92,7 @@ training:
   num_workers:         4         # parallel data-loading workers (agri-cluster has many cores)
   max_sequence_length: 72        # max timesteps — matches teacher checkpoint (24 months × 3 dekads)
   warmup_frac:         0.05      # fraction of total steps for LR warmup
-  max_shards:          150       # max NPZ shard pairs to load; --max-shards CLI overrides this
+  max_shards:          400       # max NPZ shard pairs to load; --max-shards CLI overrides this
 
 
 # -----------------------------------------------------------------------------
@@ -194,7 +200,7 @@ gee:
   project: "lucid-access-502006-b6"
 
   # Where GEE shards are saved (same format as sdp_data_dir above)
-  out_dir: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/output/gee_shards"
+  out_dir: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/outputV2/gee_shards"
 
   # Crop years to extract (first calendar year of each crop year)
   crop_years: [2025]
@@ -224,7 +230,7 @@ gee:
   with_worldcereal: false
 
   # Parallelism
-  workers: 8              # 2× for faster GEE extraction on multi-core agri-cluster
+  workers: 12             # 3× for faster GEE extraction on multi-core agri-cluster
   seed: 42
 
   # Advanced (usually leave as-is)

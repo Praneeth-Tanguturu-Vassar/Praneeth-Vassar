@@ -405,35 +405,47 @@ era5_cache = cache_dir / "era5"
 srtm_cache = cache_dir / "srtm"
 out_dir.mkdir(parents=True, exist_ok=True)
 
-era5    = Era5Land(str(era5_cache))
-terrain = Terrain(str(srtm_cache))
+# skip_era5_srtm: when True, ERA5 (bands 12-13) and SRTM (bands 14-15) are left as
+# NaN in SDP shards. paired_store.py overwrites those bands from the GEE shard at
+# training time, so fetching them here from Open-Meteo / AWS Terrarium is wasted work.
+skip_era5_srtm = sdp_cfg.get("skip_era5_srtm", False)
 
-print(f"  ERA5 cache  : {era5_cache}")
-print(f"  SRTM cache  : {srtm_cache}")
-print(f"  Output dir  : {out_dir}")
-
-# --- ERA5 sanity check: one point, one month ---
-# If NaN here → API is broken/unavailable; ERA5 bands will be NaN in all shards.
-print("  ERA5 sanity check ...", flush=True)
-_e5_lat = np.array([15.3], np.float32)
-_e5_lon = np.array([78.5], np.float32)
-_e5_test = era5.grid(_e5_lat, _e5_lon, 2025, 11)
-if np.isfinite(_e5_test).all():
-    print(f"  ERA5 ✓  Nov-2025 Nandyal:  TP={_e5_test[0,0]*1000:.1f}mm  T2M={_e5_test[1,0]-273.15:.1f}°C")
+if skip_era5_srtm:
+    era5    = None
+    terrain = None
+    print(f"  Output dir  : {out_dir}")
+    print("  ERA5 + SRTM : SKIPPED (skip_era5_srtm=true) — bands 12-15 will be NaN.")
+    print("                Values are overridden from GEE shards in paired_store.py.")
 else:
-    print("  ERA5 ✗  API returned NaN — climate bands will be NaN in all shards.")
-    print("          Check network/Open-Meteo API.  Continuing anyway.")
+    era5    = Era5Land(str(era5_cache))
+    terrain = Terrain(str(srtm_cache))
 
-# --- Pre-warm ERA5 cache for all required months (avoids slow first tiles) ---
-# Downloads all 12 months upfront in the main thread so worker threads hit the disk cache.
-print(f"  Pre-warming ERA5 cache for {n_months} months ...", flush=True)
-_t_warm = time.time()
-for _yr_m in slots:
-    try:
-        era5.grid(_e5_lat, _e5_lon, _yr_m["year"], _yr_m["month"])
-    except Exception:
-        pass   # API error already handled inside grid()
-print(f"  ERA5 pre-warm done in {time.time()-_t_warm:.1f}s")
+    print(f"  ERA5 cache  : {era5_cache}")
+    print(f"  SRTM cache  : {srtm_cache}")
+    print(f"  Output dir  : {out_dir}")
+
+    # --- ERA5 sanity check: one point, one month ---
+    # If NaN here → API is broken/unavailable; ERA5 bands will be NaN in all shards.
+    print("  ERA5 sanity check ...", flush=True)
+    _e5_lat = np.array([15.3], np.float32)
+    _e5_lon = np.array([78.5], np.float32)
+    _e5_test = era5.grid(_e5_lat, _e5_lon, 2025, 11)
+    if np.isfinite(_e5_test).all():
+        print(f"  ERA5 ✓  Nov-2025 Nandyal:  TP={_e5_test[0,0]*1000:.1f}mm  T2M={_e5_test[1,0]-273.15:.1f}°C")
+    else:
+        print("  ERA5 ✗  API returned NaN — climate bands will be NaN in all shards.")
+        print("          Check network/Open-Meteo API.  Continuing anyway.")
+
+    # --- Pre-warm ERA5 cache for all required months (avoids slow first tiles) ---
+    # Downloads all 12 months upfront in the main thread so worker threads hit the disk cache.
+    print(f"  Pre-warming ERA5 cache for {n_months} months ...", flush=True)
+    _t_warm = time.time()
+    for _yr_m in slots:
+        try:
+            era5.grid(_e5_lat, _e5_lon, _yr_m["year"], _yr_m["month"])
+        except Exception:
+            pass   # API error already handled inside grid()
+    print(f"  ERA5 pre-warm done in {time.time()-_t_warm:.1f}s")
 
 # --- Pre-build per-slot filtered S2/S1 index (computed once, reused by all tiles) ---
 # Without this, s2_dekad_composite loops through ALL dates in s2_idx for EVERY slot
@@ -570,14 +582,17 @@ def _process_one_tile(tile_num: int, tile: dict) -> str:
     lat, lon = _pixel_latlon(wgs84_tf, H, W)
 
     # SRTM (static — same value broadcast to all timesteps)
-    if verbose:
-        _safe_print(f"    Fetching SRTM ...")
-    try:
-        elev_slope = terrain.grid(wgs84_tf, (H, W))   # (2, H, W) — shared instance
-        x[:, :, 14] = elev_slope[0].ravel()[:, None]
-        x[:, :, 15] = elev_slope[1].ravel()[:, None]
-    except Exception as e:
-        _safe_print(f"    [WARNING] SRTM failed for {tile_id}: {e} — terrain bands NaN")
+    # Skipped when skip_era5_srtm=True: bands 14-15 stay NaN and are filled
+    # from the GEE shard by paired_store.py at training time.
+    if terrain is not None:
+        if verbose:
+            _safe_print(f"    Fetching SRTM ...")
+        try:
+            elev_slope = terrain.grid(wgs84_tf, (H, W))   # (2, H, W) — shared instance
+            x[:, :, 14] = elev_slope[0].ravel()[:, None]
+            x[:, :, 15] = elev_slope[1].ravel()[:, None]
+        except Exception as e:
+            _safe_print(f"    [WARNING] SRTM failed for {tile_id}: {e} — terrain bands NaN")
 
     p0 = dt.date.fromisoformat(slots_yr[0]["start"])
     era5_cache_tile = {}   # (year, month) → (2, N) float32  — per-tile cache
@@ -609,18 +624,21 @@ def _process_one_tile(tile_num: int, tile: dict) -> str:
         x[:, t, 1] = s1_vvvh[1].ravel()
 
         # ERA5 (monthly — cache inside this tile to avoid redundant fetches)
-        era5_key = (y_slot, m_slot)
-        if era5_key not in era5_cache_tile:
-            try:
-                e5 = era5.grid(lat, lon, y_slot, m_slot)   # (2, N) — shared instance
-                era5_cache_tile[era5_key] = e5
-            except Exception as e:
-                _safe_print(
-                    f"    [WARNING] ERA5 {era5_key}: {e} — climate bands NaN this month")
-                era5_cache_tile[era5_key] = np.full((2, N), np.nan, np.float32)
-        e5 = era5_cache_tile[era5_key]
-        x[:, t, 12] = e5[0]   # TP (total precipitation)
-        x[:, t, 13] = e5[1]   # T2M (2 m air temperature)
+        # Skipped when skip_era5_srtm=True: bands 12-13 stay NaN and are filled
+        # from the GEE shard by paired_store.py at training time.
+        if era5 is not None:
+            era5_key = (y_slot, m_slot)
+            if era5_key not in era5_cache_tile:
+                try:
+                    e5 = era5.grid(lat, lon, y_slot, m_slot)   # (2, N) — shared instance
+                    era5_cache_tile[era5_key] = e5
+                except Exception as e:
+                    _safe_print(
+                        f"    [WARNING] ERA5 {era5_key}: {e} — climate bands NaN this month")
+                    era5_cache_tile[era5_key] = np.full((2, N), np.nan, np.float32)
+            e5 = era5_cache_tile[era5_key]
+            x[:, t, 12] = e5[0]   # TP (total precipitation)
+            x[:, t, 13] = e5[1]   # T2M (2 m air temperature)
 
     # NDVI = (B8 − B4) / (B8 + B4), clipped to [−1, 1]
     b8    = x[:, :, 8]

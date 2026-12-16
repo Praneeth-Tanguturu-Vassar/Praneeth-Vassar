@@ -302,6 +302,77 @@ _work_queue.join()
 for t in gee_threads:
     t.join(timeout=30)
 
+# =============================================================================
+# RETRY PASS — re-extract any GEE shards with NaN in ERA5 or SRTM
+# =============================================================================
+# ERA5 (bands 12-13) and SRTM (bands 14-15) must be fully valid in GEE shards.
+# SRTM is static so GEE always has it. ERA5 from ECMWF/ERA5_LAND/MONTHLY_AGGR
+# is a complete archive; NaN means the GEE extraction failed transiently.
+# We delete the corrupted shard and re-run extract_tile synchronously.
+
+ERA5_BANDS  = slice(12, 14)   # TP, T2M
+SRTM_BANDS  = slice(14, 16)   # ELEV, SLOPE
+
+
+def _gee_shard_needs_retry(gee_path: Path) -> str:
+    """
+    Return '' if the shard is healthy, or a reason string if it needs retry.
+    Checks ERA5 (bands 12-13) and SRTM (14-15) for any NaN.
+    """
+    try:
+        z    = np.load(gee_path, allow_pickle=False)
+        x    = z["x"]                                   # (N, T, 17)
+        if not np.isfinite(x[:, :, ERA5_BANDS]).all():
+            return "era5_nan"
+        if not np.isfinite(x[:, :, SRTM_BANDS]).all():
+            return "srtm_nan"
+        return ""
+    except Exception as e:
+        return f"load_error:{e}"
+
+
+print("\n[Pipeline] Scanning GEE shards for ERA5/SRTM failures ...")
+all_gee = sorted(gee_dir.rglob("*.npz"))
+needs_retry = [(p, _gee_shard_needs_retry(p)) for p in all_gee]
+needs_retry = [(p, reason) for p, reason in needs_retry if reason]
+
+print(f"[Pipeline] {len(needs_retry)}/{len(all_gee)} GEE shard(s) need retry "
+      f"({'none' if not needs_retry else ', '.join(set(r for _, r in needs_retry))}).")
+
+retry_done = retry_fail = 0
+for gee_path, reason in needs_retry:
+    rel      = gee_path.relative_to(gee_dir)
+    sdp_path = sdp_dir / rel
+    if not sdp_path.exists():
+        print(f"  [Retry] ✗ {gee_path.name}  no SDP shard — skipped")
+        retry_fail += 1
+        continue
+
+    # Delete the bad shard so _extract_one doesn't skip it
+    try:
+        gee_path.unlink()
+    except OSError as e:
+        print(f"  [Retry] ✗ {gee_path.name}  cannot delete ({e}) — skipped")
+        retry_fail += 1
+        continue
+
+    status = _extract_one(sdp_path)
+    if status == "done":
+        # Verify the retry actually fixed the bands
+        verify_reason = _gee_shard_needs_retry(gee_path)
+        if verify_reason:
+            print(f"  [Retry] ✗ {gee_path.name}  still bad after retry ({verify_reason})")
+            retry_fail += 1
+        else:
+            print(f"  [Retry] ✓ {gee_path.name}  fixed  (was: {reason})")
+            retry_done += 1
+    else:
+        print(f"  [Retry] ✗ {gee_path.name}  extract failed ({status})")
+        retry_fail += 1
+
+if needs_retry:
+    print(f"[Pipeline] Retry results: {retry_done} fixed, {retry_fail} still failed.")
+
 elapsed_total = time.time() - t_start
 
 # =============================================================================
@@ -321,6 +392,8 @@ print(f"  GEE done       : {_counters['done']}")
 print(f"  GEE skipped    : {_counters['skipped']}")
 print(f"  GEE empty      : {_counters['empty']}")
 print(f"  GEE errors     : {_counters['error']}")
+if needs_retry:
+    print(f"  ERA5/SRTM retry: {retry_done} fixed, {retry_fail} still failed")
 print()
 print("  Next step:")
 print(f"  python kd_train.py --config {args.config}")

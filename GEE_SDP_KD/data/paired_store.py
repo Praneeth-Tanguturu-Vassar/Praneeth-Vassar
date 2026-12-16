@@ -14,12 +14,24 @@ Matching strategy:
   - We sort GEE rows by pid to restore the original SDP ordering
   - Only pixels present in BOTH shards are returned (inner join by pid)
 
+Non-optical band override (ERA5, SRTM, DW):
+  SDP has three known domain gaps vs GEE for non-optical bands:
+    - ERA5 (bands 12-13): SDP uses Open-Meteo API which can fail silently (NaN).
+      GEE uses ECMWF/ERA5_LAND/MONTHLY_AGGR which is always available.
+    - SRTM (bands 14-15): SDP uses np.gradient() on AWS Terrarium tiles which
+      overestimates slope by 10-25% vs GEE's ee.Terrain.slope() (Horn's formula).
+    - DW: SDP always stores 9 (missing) — the pipeline never reads DW from any source.
+      GEE uses GOOGLE/DYNAMICWORLD/V1 with real class labels.
+  Fix: at load time, bands 12-15 and dw from the student (SDP) are replaced with
+  the GEE values. S1 (0-1), S2 (2-11) and NDVI (16) remain from SDP because
+  those are what the student sees at inference time.
+
 Usage:
     from data.paired_store import PairedPixelDataset, paired_collate_fn
     dataset = PairedPixelDataset("data/sdp_shards", "data/gee_shards")
     loader  = DataLoader(dataset, batch_size=128, collate_fn=paired_collate_fn)
     batch   = next(iter(loader))
-    # batch keys: 'x', 'dw', 'band_mask',          ← SDP (student)
+    # batch keys: 'x', 'dw', 'band_mask',          ← SDP (student, ERA5/SRTM/DW from GEE)
     #             'gee_x', 'gee_dw', 'gee_band_mask' ← GEE (teacher)
     #             'latlon', 'months'                 ← shared metadata
 
@@ -181,6 +193,16 @@ class PairedPixelDataset(Dataset):
             if gee_mo.ndim == 1:
                 gee_mo = np.broadcast_to(gee_mo, (n_gee, T_ref)).copy()
             gee_mo = gee_mo[sort_idx]
+
+            # --- Override SDP ERA5, SRTM, and DW with GEE values ---
+            # Bands 12-13 (ERA5): SDP Open-Meteo API fails for ~13% of shards;
+            #   GEE ECMWF/ERA5_LAND/MONTHLY_AGGR is always complete.
+            # Bands 14-15 (SRTM): SDP np.gradient() overestimates slope 10-25%
+            #   vs GEE ee.Terrain.slope() (Horn's formula). Both use same SRTM source.
+            # DW: SDP always 9 (missing); GEE has real Dynamic World class labels.
+            # NDVI (band 16) stays from SDP — it's derived from SDP's own S2 bands.
+            sdp_x_raw[:, :, 12:16] = gee_x_raw[:, :, 12:16]
+            sdp_dw = gee_dw.copy()
 
             # --- Band masks (1 = missing) BEFORE normalization ---
             sdp_bm = (~np.isfinite(sdp_x_raw)).astype(np.float32)   # (M, T, 17)
