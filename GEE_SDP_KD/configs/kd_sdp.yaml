@@ -197,7 +197,7 @@ logging:
 gee:
   # GEE project — CHANGE THIS. Do NOT use ee-rajeshkatta (personal, will expire).
   # Use your org project: sustained-pod-261418 or mh-classification-embeddings
-  project: "lucid-access-502006-b6"
+  project: "mh-classification-embeddingsv2"
 
   # Where GEE shards are saved (same format as sdp_data_dir above)
   out_dir: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/outputV2/gee_shards"
