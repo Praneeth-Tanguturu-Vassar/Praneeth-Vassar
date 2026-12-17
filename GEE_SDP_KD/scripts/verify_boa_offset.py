@@ -70,9 +70,11 @@ def _read_raw_b2_at_lonlat(s2_root: Path, date_str: str, lon: float, lat: float)
     Returns (value, tif_path) or (None, reason_str).
     """
     try:
-        year  = int(date_str[:4])
-        month = int(date_str[4:6])
-        day   = int(date_str[6:8])
+        # Accept both YYYYMMDD and YYYY-MM-DD formats
+        ds    = date_str.replace("-", "")
+        year  = int(ds[:4])
+        month = int(ds[4:6])
+        day   = int(ds[6:8])
     except (ValueError, IndexError):
         return None, f"bad date_str={date_str!r}"
 
@@ -170,7 +172,8 @@ else:
     print(f"  Date         : {date_str}")
     print(f"  Lat / Lon    : {lat:.5f} / {lon:.5f}")
 
-    d = dt.date(int(date_str[:4]), int(date_str[4:6]), int(date_str[6:8]))
+    ds = date_str.replace("-", "")
+    d = dt.date(int(ds[:4]), int(ds[4:6]), int(ds[6:8]))
     is_baseline4 = d >= S2_BASELINE4_START
     print(f"  Post-2022-01-25 (baseline≥4)? {'YES → offset expected' if is_baseline4 else 'NO → no offset should apply!'}")
 
