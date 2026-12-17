@@ -149,18 +149,18 @@ def _extract_one(sdp_path: Path) -> str:
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Load SDP shard
+    # Load SDP shard — access arrays inside try because NpzFile loads lazily;
+    # z["latlon"] can raise BadZipFile even when np.load() itself succeeds
+    # (happens when the shard was partially written e.g. during "too many open files").
     try:
-        z = np.load(sdp_path, allow_pickle=False)
+        z        = np.load(sdp_path, allow_pickle=False)
+        if "latlon" not in z:
+            return "error:no_latlon"
+        latlon   = z["latlon"]
+        district = str(z["district"]) if "district" in z else ""
+        year     = int(z["crop_year"]) if "crop_year" in z else default_year
     except Exception as e:
         return f"error:load:{e}"
-
-    if "latlon" not in z:
-        return "error:no_latlon"
-
-    latlon   = z["latlon"]
-    district = str(z["district"]) if "district" in z else ""
-    year     = int(z["crop_year"]) if "crop_year" in z else default_year
 
     points = [{"lat": float(ll[0]), "lon": float(ll[1])} for ll in latlon]
     lats, lons = latlon[:, 0], latlon[:, 1]
@@ -236,7 +236,10 @@ def _gee_worker(worker_id: int):
                 break
             continue
 
-        status = _extract_one(sdp_path)
+        try:
+            status = _extract_one(sdp_path)
+        except Exception as e:
+            status = f"error:uncaught:{e}"
 
         with _counter_lock:
             key = "error" if status.startswith("error") else status
