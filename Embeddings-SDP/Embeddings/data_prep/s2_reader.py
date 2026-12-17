@@ -258,6 +258,7 @@ def s2_dekad_composite(
             off = _boa_offset(prod_key, date_str, arr[0], rank == 2)
             if off:
                 arr -= off
+                arr = np.clip(arr, 0, None)   # reflectance cannot be negative after BOA subtraction
 
             # Per-pixel: update where this observation is better (higher rank, or same rank + lower B2)
             b2     = np.where(np.isfinite(arr[0]), arr[0], np.inf)
