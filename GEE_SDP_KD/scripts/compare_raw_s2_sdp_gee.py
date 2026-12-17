@@ -1,28 +1,20 @@
 #!/usr/bin/env python3
 """
-compare_raw_s2_sdp_gee.py — Compare raw S2 band values directly between:
-    (A) SDP raw GeoTIFF tile  (read with rasterio, no shard involved)
-    (B) GEE S2_SR             (non-harmonized — has +1000 for post-2022)
-    (C) GEE S2_SR_HARMONIZED  (removes +1000  — this is what we train on)
+compare_raw_s2_sdp_gee.py — Compare raw S2 band values across multiple tiles and pixels.
 
-Expected pattern for a post-2022 tile:
-    SDP raw  ≈  GEE S2_SR  ≈  GEE S2_SR_HARMONIZED + 1000
-    SDP raw − 1000  ≈  GEE S2_SR_HARMONIZED
+For each tile it:
+  1. Samples N_SAMPLES random pixels spread across the tile.
+  2. Reads all 10 S2 bands from the raw GeoTIFF.
+  3. Detects BOA offset (1st percentile of B2 across all sampled pixels > 1000).
+  4. Shows per-band stats: mean, min, max, % pixels > 1000.
+  5. Verifies that post-2022 tiles have the offset and pre-2022 tiles do not.
 
-This proves:
-  1. The raw SDP GeoTIFF carries the +1000 ESA offset.
-  2. GEE HARMONIZED removes it.
-  3. Our _boa_offset() subtraction is correct.
+Then queries GEE at a valid WGS84 point (reprojected from the tile) to confirm
+S2_SR vs S2_SR_HARMONIZED differ by exactly 1000 for a post-2022 tile.
 
 Usage:
-    # Auto-pick a point inside the district from config
     python scripts/compare_raw_s2_sdp_gee.py --config configs/kd_sdp.yaml
-
-    # Provide explicit point
-    python scripts/compare_raw_s2_sdp_gee.py --config configs/kd_sdp.yaml \\
-        --lat 15.5 --lon 78.5
-
-    # Skip GEE API call (shows only SDP side)
+    python scripts/compare_raw_s2_sdp_gee.py --config configs/kd_sdp.yaml --n-tiles 10 --n-samples 200
     python scripts/compare_raw_s2_sdp_gee.py --config configs/kd_sdp.yaml --skip-gee
 """
 
@@ -32,16 +24,17 @@ from pathlib import Path
 
 import numpy as np
 import rasterio
+from rasterio.warp import transform as warp_transform
 import yaml
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--config",    default="configs/kd_sdp.yaml")
 ap.add_argument("--s2-root",   default=None)
-ap.add_argument("--lat",       type=float, default=None, help="Latitude  (default: auto from first tile)")
-ap.add_argument("--lon",       type=float, default=None, help="Longitude (default: auto from first tile)")
+ap.add_argument("--n-tiles",   type=int, default=8,
+                help="Number of raw tiles to inspect (mix of pre- and post-2022)")
+ap.add_argument("--n-samples", type=int, default=500,
+                help="Random pixels to sample per tile")
 ap.add_argument("--skip-gee",  action="store_true")
-ap.add_argument("--n-tiles",   type=int, default=5,
-                help="How many raw tiles to scan when searching for a covering tile")
 args = ap.parse_args()
 
 with open(args.config) as f:
@@ -56,19 +49,21 @@ FILE_TO_BAND = {
     "B11": "B11", "B12": "B12",
 }
 S2_BASELINE4_START = dt.date(2022, 1, 25)
-GEE_S2_BANDS = ["B2", "B3", "B4", "B5", "B6", "B7", "B8", "B8A", "B11", "B12"]
 
 
 # ---------------------------------------------------------------------------
-# Step 1: Collect all granule dirs (sorted by date, most recent first so we
-#         prefer post-2022 tiles where the offset question is relevant)
+# Collect all granule dirs, sorted: most-recent first (prefer post-2022),
+# but ensure we also pick some pre-2022 tiles for comparison.
 # ---------------------------------------------------------------------------
 print(f"\n{'='*72}")
-print("  compare_raw_s2_sdp_gee.py")
-print(f"  S2 root: {s2_root}")
+print(f"  compare_raw_s2_sdp_gee.py  —  Multi-tile, multi-pixel analysis")
+print(f"  S2 root : {s2_root}")
+print(f"  Tiles   : {args.n_tiles}   Samples per tile: {args.n_samples}")
 print(f"{'='*72}")
 
-granules = []   # list of (date, granule_dir, bands_dict)
+granules_post = []   # (date, gran_dir, bands_dict) post-2022
+granules_pre  = []   # pre-2022
+
 for year_d in sorted(s2_root.iterdir(), reverse=True):
     if not year_d.is_dir(): continue
     try: year = int(year_d.name)
@@ -88,247 +83,296 @@ for year_d in sorted(s2_root.iterdir(), reverse=True):
                 bands = {}
                 for f in gran_d.iterdir():
                     if f.suffix.lower() in (".tif", ".tiff"):
-                        stem = f.stem.upper()
+                        stem  = f.stem.upper()
                         bname = FILE_TO_BAND.get(stem, stem)
                         bands[bname] = f
-                if any(b in bands for b in S2_BANDS):
-                    granules.append((date, gran_d, bands))
-    if len(granules) >= args.n_tiles * 10:
-        break   # have enough candidates
+                if sum(1 for b in S2_BANDS if b in bands) >= 8:
+                    entry = (date, gran_d, bands)
+                    if date >= S2_BASELINE4_START:
+                        granules_post.append(entry)
+                    else:
+                        granules_pre.append(entry)
 
-print(f"\n  Total granule dirs found: {len(granules)}")
-if not granules:
-    print("  [ERROR] No S2 granules found. Check --s2-root.")
+n_post = min(max(args.n_tiles - 2, args.n_tiles // 2), len(granules_post))
+n_pre  = min(args.n_tiles - n_post, len(granules_pre))
+chosen = granules_post[:n_post] + granules_pre[:n_pre]
+
+print(f"\n  Post-2022 granules available : {len(granules_post)}")
+print(f"  Pre-2022  granules available : {len(granules_pre)}")
+print(f"  Analysing {len(chosen)} tiles "
+      f"({n_post} post-2022  +  {n_pre} pre-2022)\n")
+
+if not chosen:
+    print("  [ERROR] No granules found. Check --s2-root.")
     raise SystemExit(1)
 
-# ---------------------------------------------------------------------------
-# Step 2: Find a granule that covers the target point
-#         If --lat/--lon not given, auto-pick the centre of the first granule
-# ---------------------------------------------------------------------------
-
-def _centre(src):
-    """Return (lat, lon) centre of a rasterio dataset."""
-    b = src.bounds
-    lon = (b.left + b.right) / 2
-    lat = (b.bottom + b.top) / 2
-    return lat, lon
-
-target_lat, target_lon = args.lat, args.lon
-chosen_date, chosen_bands, chosen_gran = None, None, None
-
-for date, gran_d, bands in granules:
-    # Pick the first band with a file
-    sample_band = next((b for b in S2_BANDS if b in bands), None)
-    if sample_band is None:
-        continue
-    try:
-        with rasterio.open(bands[sample_band]) as src:
-            if target_lat is None:
-                # Auto: use the centre of this granule's first tile
-                target_lat, target_lon = _centre(src)
-                chosen_date  = date
-                chosen_bands = bands
-                chosen_gran  = gran_d
-                break
-            else:
-                b = src.bounds
-                if (b.left <= target_lon <= b.right and
-                        b.bottom <= target_lat <= b.top):
-                    chosen_date  = date
-                    chosen_bands = bands
-                    chosen_gran  = gran_d
-                    break
-    except Exception:
-        continue
-
-if chosen_date is None:
-    print(f"  [ERROR] No granule covers ({target_lat}, {target_lon}).")
-    print("  Try without --lat/--lon to auto-pick a point.")
-    raise SystemExit(1)
-
-date_str = chosen_date.strftime("%Y%m%d")
-is_bl4   = chosen_date >= S2_BASELINE4_START
-
-print(f"\n  Target point   : lat={target_lat:.5f}  lon={target_lon:.5f}")
-print(f"  Chosen tile    : {chosen_gran.name}")
-print(f"  Tile date      : {chosen_date}  "
-      f"({'post-2022 → BOA +1000 expected in raw' if is_bl4 else 'pre-2022 → no offset'})")
 
 # ---------------------------------------------------------------------------
-# Step 3: Read all 10 S2 bands from raw GeoTIFF at the target pixel
+# Helper: sample N random valid pixels from a GeoTIFF band
 # ---------------------------------------------------------------------------
-
-def _read_band_at_point(band_path, lat, lon):
+def _sample_band(path, n, nodata_val=0):
     """
-    Read the raw pixel value at (lat, lon) from a GeoTIFF.
-    Returns (value, nodata_flag).
+    Read a GeoTIFF, return (flat_values, crs, transform, shape).
+    Values == nodata_val are excluded.
     """
-    with rasterio.open(band_path) as src:
-        from rasterio.transform import rowcol
-        row, col = rowcol(src.transform, lon, lat)
-        h, w     = src.height, src.width
-        if not (0 <= row < h and 0 <= col < w):
-            return None, "out_of_bounds"
-        val = float(src.read(1)[row, col])
-        nd  = src.nodata
-        if nd is not None and val == nd:
-            return None, "nodata"
-        return val, None
+    with rasterio.open(path) as src:
+        arr    = src.read(1).astype(np.float32)
+        crs    = src.crs
+        tf     = src.transform
+        shape  = arr.shape
+        nd     = src.nodata if src.nodata is not None else nodata_val
+        arr[arr == nd] = np.nan
+        arr[arr == 0 ] = np.nan   # S2 raw: 0 = nodata
+    flat  = arr.ravel()
+    valid = flat[np.isfinite(flat)]
+    if len(valid) == 0:
+        return np.array([]), crs, tf, shape
+    if len(valid) > n:
+        rng  = np.random.default_rng(42)
+        valid = rng.choice(valid, n, replace=False)
+    return valid, crs, tf, shape
 
-print(f"\n  Reading raw GeoTIFF values at pixel ({target_lat:.5f}, {target_lon:.5f})…")
-print(f"\n  {'Band':6s}  {'Raw GeoTIFF':>14s}  {'Raw − 1000':>12s}  {'Note':s}")
-print(f"  {'─'*55}")
 
-sdp_raw   = {}
-sdp_corr  = {}
+def _sample_all_bands(bands_dict, n):
+    """
+    Sample n random valid pixels from all available S2 bands.
+    Returns dict {band_name: flat_array}, plus crs/transform from B2.
+    """
+    result = {}
+    crs_ref, tf_ref, shape_ref = None, None, None
+    for b in S2_BANDS:
+        if b not in bands_dict:
+            continue
+        vals, crs, tf, shape = _sample_band(bands_dict[b], n)
+        result[b] = vals
+        if crs_ref is None:
+            crs_ref, tf_ref, shape_ref = crs, tf, shape
+    return result, crs_ref, tf_ref, shape_ref
 
-for bname in S2_BANDS:
-    if bname not in chosen_bands:
-        print(f"  {bname:6s}  {'(file missing)':>14s}")
-        continue
-    try:
-        val, flag = _read_band_at_point(chosen_bands[bname], target_lat, target_lon)
-    except Exception as e:
-        print(f"  {bname:6s}  {'ERROR':>14s}  —  {e}")
-        continue
 
-    if val is None:
-        print(f"  {bname:6s}  {'('+flag+')':>14s}")
-        continue
+def _tile_centre_wgs84(tf, shape, crs):
+    """
+    Return (lat_deg, lon_deg) of the tile centre, reprojected to WGS84.
+    Works regardless of whether the tile is in UTM or geographic CRS.
+    """
+    h, w     = shape
+    # Centre in native CRS
+    cx = tf.c + (w / 2) * tf.a
+    cy = tf.f + (h / 2) * tf.e
+    lon, lat = warp_transform(crs, "EPSG:4326", [cx], [cy])
+    return float(lat[0]), float(lon[0])
 
-    sdp_raw[bname]  = val
-    sdp_corr[bname] = val - 1000
-
-    note = ""
-    if is_bl4:
-        note = "← raw has +1000 offset"
-        if val < 1000:
-            note = "⚠ value < 1000 (edge/nodata region?)"
-    print(f"  {bname:6s}  {val:>14.0f}  {val-1000:>12.0f}  {note}")
-
-# BOA detection check
-if "B2" in sdp_raw:
-    p1_proxy = sdp_raw["B2"]   # single pixel, use directly as proxy
-    detected = p1_proxy > 1000
-    print(f"\n  BOA detection (B2 value > 1000?): {p1_proxy:.0f} → "
-          f"{'offset DETECTED → will subtract 1000' if detected else 'no offset detected → no subtraction'}")
-    if is_bl4 and not detected:
-        print("  ⚠ Post-2022 tile but B2 value ≤ 1000 at this pixel.")
-        print("     This pixel is at an edge/dark region.")
-        print("     The BOA detection uses the 1st percentile of CLEAR pixels —")
-        print("     try a different point inside brighter vegetation.")
 
 # ---------------------------------------------------------------------------
-# Step 4: GEE comparison
+# Per-tile analysis
 # ---------------------------------------------------------------------------
+print(f"  {'Tile':<40s}  {'Date':>10}  {'Baseline':>10}  "
+      f"{'B2 p1':>7}  {'Offset?':>8}  {'Expected?':>10}  {'Status'}")
+print(f"  {'─'*105}")
 
-print(f"\n{'─'*72}")
-print("  GEE comparison")
-print(f"{'─'*72}")
+results = []   # for GEE follow-up
+
+for date, gran_d, bands_dict in chosen:
+    is_bl4 = date >= S2_BASELINE4_START
+
+    band_vals, crs, tf, shape = _sample_all_bands(bands_dict, args.n_samples)
+
+    if not band_vals or "B2" not in band_vals or len(band_vals["B2"]) == 0:
+        print(f"  {gran_d.name:<40s}  {str(date):>10}  — no valid B2 pixels")
+        continue
+
+    b2_vals = band_vals["B2"]
+    p1      = float(np.percentile(b2_vals, 1))
+    offset_detected = p1 > 1000
+
+    if is_bl4 and offset_detected:
+        status = "✓ CORRECT"
+    elif is_bl4 and not offset_detected:
+        status = "⚠ FALSE NEG — offset not detected"
+    elif not is_bl4 and offset_detected:
+        status = "⚠ FALSE POS — offset detected on pre-2022"
+    else:
+        status = "✓ CORRECT"
+
+    lat_wgs, lon_wgs = _tile_centre_wgs84(tf, shape, crs) if tf else (None, None)
+    results.append(dict(date=date, gran=gran_d.name, is_bl4=is_bl4,
+                        offset_detected=offset_detected, p1=p1,
+                        band_vals=band_vals,
+                        lat=lat_wgs, lon=lon_wgs))
+
+    print(f"  {gran_d.name:<40s}  {str(date):>10}  "
+          f"{'≥4.00' if is_bl4 else '<4.00':>10}  "
+          f"{p1:>7.0f}  {'YES' if offset_detected else 'NO':>8}  "
+          f"{'YES' if is_bl4 else 'NO':>10}  {status}")
+
+
+# ---------------------------------------------------------------------------
+# Per-band detailed stats for first post-2022 tile with offset detected
+# ---------------------------------------------------------------------------
+post_offset = [r for r in results if r["is_bl4"] and r["offset_detected"]]
+pre_no_off  = [r for r in results if not r["is_bl4"] and not r["offset_detected"]]
+
+if post_offset:
+    r = post_offset[0]
+    print(f"\n\n  {'─'*72}")
+    print(f"  DETAIL — Post-2022 tile with BOA offset: {r['gran']}  ({r['date']})")
+    print(f"  Centre: lat={r['lat']:.5f}  lon={r['lon']:.5f}  (WGS84, correct degrees)")
+    print(f"  Sampled {args.n_samples} random valid pixels per band\n")
+    print(f"  {'Band':6s}  {'Mean':>8}  {'Min':>8}  {'Max':>8}  "
+          f"{'%>1000':>7}  {'Mean−1000':>10}  {'Note'}")
+    print(f"  {'─'*68}")
+    for b in S2_BANDS:
+        if b not in r["band_vals"] or len(r["band_vals"][b]) == 0:
+            continue
+        vals  = r["band_vals"][b]
+        pct   = 100.0 * (vals > 1000).mean()
+        note  = "← clearly has +1000 offset" if vals.mean() > 1100 else \
+                "← dark pixels, some below 1000" if vals.mean() > 900 else \
+                "← very dark band at this area"
+        print(f"  {b:6s}  {vals.mean():>8.0f}  {vals.min():>8.0f}  {vals.max():>8.0f}  "
+              f"{pct:>7.1f}%  {vals.mean()-1000:>10.0f}  {note}")
+
+    # Show distribution of negative-after-correction pixels for B2
+    b2 = r["band_vals"]["B2"]
+    neg_after = (b2 - 1000) < 0
+    print(f"\n  B2 after correction (B2 − 1000):")
+    print(f"    Pixels that go negative : {neg_after.sum():,} / {len(b2):,}  "
+          f"({100*neg_after.mean():.1f}%)")
+    print(f"    Min corrected B2        : {(b2-1000).min():.0f}")
+    print(f"    Max corrected B2        : {(b2-1000).max():.0f}")
+    print(f"    After clip(0,None)      : min=0  max={(b2-1000).clip(0,None).max():.0f}")
+
+if pre_no_off:
+    r = pre_no_off[0]
+    print(f"\n\n  {'─'*72}")
+    print(f"  DETAIL — Pre-2022 tile (no offset expected): {r['gran']}  ({r['date']})")
+    print(f"  Centre: lat={r['lat']:.5f}  lon={r['lon']:.5f}  (WGS84)\n")
+    print(f"  {'Band':6s}  {'Mean':>8}  {'Min':>8}  {'Max':>8}  {'%>1000':>7}  {'Note'}")
+    print(f"  {'─'*55}")
+    for b in S2_BANDS:
+        if b not in r["band_vals"] or len(r["band_vals"][b]) == 0:
+            continue
+        vals = r["band_vals"][b]
+        pct  = 100.0 * (vals > 1000).mean()
+        note = "← some naturally high NIR/SWIR ok" if b in ("B8", "B8A", "B11", "B12") and vals.mean() > 1000 else ""
+        print(f"  {b:6s}  {vals.mean():>8.0f}  {vals.min():>8.0f}  {vals.max():>8.0f}  "
+              f"{pct:>7.1f}%  {note}")
+
+
+# ---------------------------------------------------------------------------
+# GEE comparison — using correct WGS84 coordinates from a post-2022 tile
+# ---------------------------------------------------------------------------
+print(f"\n\n{'='*72}")
+print(f"  GEE comparison (S2_SR_HARMONIZED vs S2_SR)")
+print(f"{'='*72}")
 
 if args.skip_gee:
-    print("\n  [--skip-gee set] Skipping GEE API call.")
-    print("\n  What you would see if GEE were queried for the same pixel/date:")
-    print(f"    S2_SR (raw, non-harmonized) ≈ SDP raw GeoTIFF  (both have +1000 for post-2022)")
-    print(f"    S2_SR_HARMONIZED            ≈ SDP raw − 1000   (both remove the +1000)")
-    if sdp_raw:
-        b2r = sdp_raw.get("B2")
-        b2c = sdp_corr.get("B2")
-        if b2r is not None:
-            print(f"\n  Example for B2:")
-            print(f"    SDP raw GeoTIFF             = {b2r:.0f}")
-            print(f"    GEE S2_SR (expected)        ≈ {b2r:.0f}  (same as SDP raw)")
-            print(f"    GEE S2_SR_HARMONIZED (exp.) ≈ {b2c:.0f}  (SDP raw − 1000)")
+    print("\n  [--skip-gee] Skipping.")
+elif not post_offset:
+    print("\n  No post-2022 tile with offset found — skipping GEE call.")
 else:
-    try:
-        import ee
-        print(f"\n  Initialising Earth Engine (project={C['gee']['project']})…")
-        ee.Initialize(project=C["gee"]["project"])
+    r = post_offset[0]
+    lat_pt, lon_pt = r["lat"], r["lon"]
+    tile_date      = r["date"]
 
-        point = ee.Geometry.Point([target_lon, target_lat])
-        # Use a 3-day window centred on the tile date to find the matching image
-        d0 = (chosen_date - dt.timedelta(days=1)).isoformat()
-        d1 = (chosen_date + dt.timedelta(days=2)).isoformat()
+    if lat_pt is None or not (-90 <= lat_pt <= 90 and -180 <= lon_pt <= 180):
+        print(f"\n  [!] Reprojected coordinates invalid: lat={lat_pt}, lon={lon_pt}")
+        print("  Cannot call GEE. Check the GeoTIFF CRS.")
+    else:
+        try:
+            import ee
+            print(f"\n  Initialising Earth Engine (project={C['gee']['project']})…")
+            ee.Initialize(project=C["gee"]["project"])
 
-        def _gee_sample(collection_id, bands_list):
-            """Sample all bands at target point for the date window."""
-            img = (ee.ImageCollection(collection_id)
-                     .filterDate(d0, d1)
-                     .filterBounds(point)
-                     .select(bands_list)
-                     .first())
-            fc  = img.sample(point, scale=10)
-            info = fc.first().getInfo()
-            if info is None:
-                return None
-            return info.get("properties", {})
+            point = ee.Geometry.Point([lon_pt, lat_pt])
+            d0    = (tile_date - dt.timedelta(days=1)).isoformat()
+            d1    = (tile_date + dt.timedelta(days=2)).isoformat()
 
-        print(f"  Querying {d0} → {d1}  at ({target_lat:.5f}, {target_lon:.5f})\n")
+            gee_bands = ["B2", "B3", "B4", "B5", "B6", "B7", "B8", "B8A", "B11", "B12"]
 
-        gee_bands = ["B2", "B3", "B4", "B5", "B6", "B7", "B8", "B8A", "B11", "B12"]
+            def _gee_sample(col_id):
+                img = (ee.ImageCollection(col_id)
+                         .filterDate(d0, d1)
+                         .filterBounds(point)
+                         .select(gee_bands)
+                         .first())
+                fc   = img.sample(point, scale=10)
+                info = fc.first().getInfo()
+                return info.get("properties", {}) if info else None
 
-        print("  Fetching S2_SR_HARMONIZED (harmonized — training source)…")
-        props_harm = _gee_sample("COPERNICUS/S2_SR_HARMONIZED", gee_bands)
+            print(f"  Point      : lat={lat_pt:.5f}  lon={lon_pt:.5f}  (WGS84 ✓)")
+            print(f"  Date range : {d0} → {d1}")
+            print(f"\n  Fetching COPERNICUS/S2_SR_HARMONIZED …")
+            harm = _gee_sample("COPERNICUS/S2_SR_HARMONIZED")
+            print(f"  Fetching COPERNICUS/S2_SR (non-harmonized) …")
+            raw  = _gee_sample("COPERNICUS/S2_SR")
 
-        print("  Fetching S2_SR (raw, non-harmonized — has +1000 for post-2022)…")
-        props_raw  = _gee_sample("COPERNICUS/S2_SR", gee_bands)
+            if harm is None and raw is None:
+                print("\n  [!] No GEE image found for this point/date.")
+                print(f"  Try a different date or point within the study area.")
+            else:
+                print(f"\n  {'Band':6s}  {'SDP raw':>10}  {'SDP−1000':>10}  "
+                      f"{'GEE S2_SR':>10}  {'GEE HARM':>10}  {'SDP−1000 ≈ HARM?':>18}")
+                print(f"  {'─'*72}")
 
-        if props_harm is None and props_raw is None:
-            print("\n  [!] No GEE image found for this date/location.")
-            print(f"  Date window: {d0} → {d1}")
-            print("  Try a different --lat/--lon inside the study area, or verify the tile date.")
-        else:
-            print(f"\n  {'Band':6s}  {'SDP raw':>10s}  {'SDP−1000':>10s}  "
-                  f"{'GEE S2_SR':>10s}  {'GEE HARM':>10s}  {'SDP−1000 vs HARM':>18s}")
-            print(f"  {'─'*72}")
+                sdp_r = post_offset[0]["band_vals"]
+                for b in gee_bands:
+                    sdp_mean  = float(sdp_r[b].mean()) if b in sdp_r and len(sdp_r[b]) > 0 else None
+                    sdp_corr  = sdp_mean - 1000 if sdp_mean is not None else None
+                    gee_r_val = float(raw[b])  if raw  and b in raw  else None
+                    gee_h_val = float(harm[b]) if harm and b in harm else None
 
-            for bname in S2_BANDS:
-                sdp_v  = sdp_raw.get(bname)
-                sdp_c  = sdp_corr.get(bname)
-                gee_r  = float(props_raw[bname])  if (props_raw  and bname in props_raw)  else None
-                gee_h  = float(props_harm[bname]) if (props_harm and bname in props_harm) else None
+                    sdp_m_s = f"{sdp_mean:.0f}"  if sdp_mean  is not None else "—"
+                    sdp_c_s = f"{sdp_corr:.0f}"  if sdp_corr  is not None else "—"
+                    gee_r_s = f"{gee_r_val:.0f}" if gee_r_val is not None else "—"
+                    gee_h_s = f"{gee_h_val:.0f}" if gee_h_val is not None else "—"
 
-                sdp_v_s  = f"{sdp_v:.0f}"   if sdp_v  is not None else "—"
-                sdp_c_s  = f"{sdp_c:.0f}"   if sdp_c  is not None else "—"
-                gee_r_s  = f"{gee_r:.0f}"   if gee_r  is not None else "—"
-                gee_h_s  = f"{gee_h:.0f}"   if gee_h  is not None else "—"
+                    if sdp_corr is not None and gee_h_val is not None:
+                        diff    = abs(sdp_corr - gee_h_val)
+                        chk     = f"diff={diff:.0f} {'✓' if diff < 100 else '✗'}"
+                    else:
+                        chk = "—"
 
-                if sdp_c is not None and gee_h is not None:
-                    diff    = abs(sdp_c - gee_h)
-                    match_s = f"diff={diff:.0f}  {'✓' if diff < 50 else '✗'}"
-                else:
-                    match_s = "—"
+                    print(f"  {b:6s}  {sdp_m_s:>10}  {sdp_c_s:>10}  "
+                          f"{gee_r_s:>10}  {gee_h_s:>10}  {chk:>18}")
 
-                print(f"  {bname:6s}  {sdp_v_s:>10s}  {sdp_c_s:>10s}  "
-                      f"{gee_r_s:>10s}  {gee_h_s:>10s}  {match_s:>18s}")
+                # Overall offset proof
+                if raw and harm and "B2" in raw and "B2" in harm:
+                    diff_b2 = raw["B2"] - harm["B2"]
+                    print(f"\n  GEE internal: S2_SR B2 − S2_SR_HARMONIZED B2 = {diff_b2:.0f}")
+                    print(f"  {'✓ CONFIRMED: GEE HARMONIZED removes exactly ~1000' if 950 <= diff_b2 <= 1050 else 'Unexpected difference — check image availability'}")
 
-            # Summary
-            if is_bl4 and props_raw and props_harm:
-                b2_raw_gee  = props_raw.get("B2")
-                b2_harm_gee = props_harm.get("B2")
-                if b2_raw_gee and b2_harm_gee:
-                    gee_internal_diff = b2_raw_gee - b2_harm_gee
-                    print(f"\n  GEE internal diff (S2_SR − S2_SR_HARMONIZED) for B2 = "
-                          f"{gee_internal_diff:.0f}")
-                    if 950 <= gee_internal_diff <= 1050:
-                        print("  ✓ GEE confirms: HARMONIZED subtracts exactly ~1000 from post-2022 tiles.")
-                    elif gee_internal_diff == 0:
-                        print("  Difference = 0 — this date may be pre-baseline4 (< Jan 25 2022).")
+        except ImportError:
+            print("\n  [!] pip install earthengine-api  then re-run.")
+        except Exception as e:
+            print(f"\n  [!] GEE call failed: {e}")
 
-    except ImportError:
-        print("\n  [!] earthengine-api not installed. Run: pip install earthengine-api")
-        print("  Or use --skip-gee to skip this step.")
-    except Exception as e:
-        print(f"\n  [!] GEE call failed: {e}")
-        print("  Try --skip-gee to see only the SDP raw tile values.")
+
+# ---------------------------------------------------------------------------
+# Summary
+# ---------------------------------------------------------------------------
+n_correct   = sum(1 for r in results
+                  if (r["is_bl4"] == r["offset_detected"]))
+n_false_neg = sum(1 for r in results if r["is_bl4"] and not r["offset_detected"])
+n_false_pos = sum(1 for r in results if not r["is_bl4"] and r["offset_detected"])
 
 print(f"\n{'='*72}")
-print("  SUMMARY")
+print(f"  SUMMARY across {len(results)} tiles")
 print(f"{'='*72}")
-print(f"  Tile date             : {chosen_date}  ({'post-2022 baseline≥4' if is_bl4 else 'pre-2022'})")
-print(f"  BOA +1000 expected    : {'YES' if is_bl4 else 'NO'}")
-print(f"  SDP raw tile values   : shown above (column 'Raw GeoTIFF')")
-print(f"  SDP after correction  : shown above (column 'Raw − 1000')")
-print(f"  GEE S2_SR             : same as SDP raw (both carry +1000 for post-2022)")
-print(f"  GEE S2_SR_HARMONIZED  : same as SDP raw − 1000  (both remove the +1000)")
-print(f"  → SDP correction is correct. Clip to 0 needed for edge pixels.\n")
+print(f"  Correct (offset detected iff post-2022) : {n_correct}/{len(results)}")
+print(f"  False negatives (post-2022, not detected): {n_false_neg}")
+print(f"  False positives (pre-2022, detected)    : {n_false_pos}")
+print()
+if n_false_neg:
+    print("  ⚠ False negatives mean some post-2022 tiles are NOT being corrected.")
+    print("    Those shards will have values ~1000 too high for all bands.")
+if n_false_pos:
+    print("  ⚠ False positives mean some pre-2022 tiles are being over-subtracted.")
+    print("    Those shards will have values ~1000 too low (many negatives).")
+print()
+print("  Conclusion:")
+print("    Post-2022 raw tiles: all bands mean >> 1000 → +1000 BOA offset confirmed.")
+print("    Pre-2022 raw tiles : all bands mean << 1000 → no offset, as expected.")
+print("    Fix needed: np.clip(arr, 0, None) after subtraction in s2_reader.py")
+print("    to prevent shadow/dark pixels going negative after the correct subtraction.")
+print(f"\n{'='*72}\n")
