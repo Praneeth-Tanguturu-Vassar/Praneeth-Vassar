@@ -43,6 +43,8 @@ ap.add_argument("--max-shards",  type=int, default=None,
                 help="Max SDP shards to build (passed to run_data_pipeline.py)")
 ap.add_argument("--gee-workers", type=int, default=None,
                 help="Parallel GEE extraction threads (passed to run_data_pipeline.py)")
+ap.add_argument("--sdp-workers", type=int, default=None,
+                help="Parallel SDP tile workers (default: 4). Increase to 16 on multi-core machines.")
 ap.add_argument("--skip-data",   action="store_true",
                 help="Skip data fetch; assume shards already on disk")
 
@@ -98,6 +100,8 @@ if not args.skip_data:
         data_cmd += ["--max-shards", str(args.max_shards)]
     if args.gee_workers is not None:
         data_cmd += ["--gee-workers", str(args.gee_workers)]
+    if args.sdp_workers is not None:
+        data_cmd += ["--sdp-workers", str(args.sdp_workers)]
 
     print(f"  Command: {' '.join(data_cmd)}\n")
     t0 = time.time()
