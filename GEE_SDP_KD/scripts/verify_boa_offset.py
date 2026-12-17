@@ -117,16 +117,17 @@ shard_paths = sorted(sdp_dir.rglob("*.npz"))[:args.n_shards]
 print(f"\n  Scanning {len(shard_paths)} shards in {sdp_dir}")
 
 found = []   # list of (npz_val, lat, lon, date_str, shard_name)
+n_corrupt = 0
 for sp in shard_paths:
     try:
-        z = np.load(sp, allow_pickle=False)
+        z      = np.load(sp, allow_pickle=False)
+        x      = z["x"].astype(np.float32)   # (N, T, 17)  ← lazy load, must be inside try
+        latlon = z["latlon"]                   # (N, 2) — lat, lon
+        dates  = z["dates"]                    # (T,) date strings YYYYMMDD
     except Exception as e:
         print(f"  [SKIP] {sp.name}: {e}")
+        n_corrupt += 1
         continue
-
-    x      = z["x"].astype(np.float32)   # (N, T, 17)
-    latlon = z["latlon"]                   # (N, 2) — lat, lon
-    dates  = z["dates"]                    # (T,) date strings YYYYMMDD
 
     b2 = x[:, :, S2_B2_IDX]              # (N, T)
     neg_mask = b2 < 0
@@ -141,6 +142,10 @@ for sp in shard_paths:
     lat, lon = float(latlon[pi, 0]), float(latlon[pi, 1])
     date_str = str(dates[ti])
     found.append((npz_val, lat, lon, date_str, sp.name, int(neg_mask.sum())))
+
+if n_corrupt:
+    print(f"\n  Corrupt shards skipped: {n_corrupt} (BadZipFile — from previous run with too many open files)")
+    print(f"  Increase --n-shards if too few good shards were checked.\n")
 
 if not found:
     print("\n  No negative B2 values found in scanned shards.")
