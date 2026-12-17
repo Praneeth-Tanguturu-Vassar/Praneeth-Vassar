@@ -39,8 +39,6 @@ Usage:
 """
 
 import argparse
-import os
-import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -116,21 +114,10 @@ for sp in shards:
     # Write all keys back, replacing only "x"
     new_data = {k: (x_new if k == "x" else z[k]) for k in z.files}
 
-    # Atomic write: temp file in same directory → rename
-    tmp_fd, tmp_path = tempfile.mkstemp(dir=sp.parent, suffix=".npz.tmp")
-    os.close(tmp_fd)
+    # Direct overwrite (filesystem does not support atomic rename)
     try:
-        np.savez_compressed(tmp_path, **new_data)
-        # savez_compressed appends .npz if not already present
-        saved = Path(tmp_path + ".npz") if not tmp_path.endswith(".npz") else Path(tmp_path)
-        if not saved.exists():
-            saved = Path(tmp_path)   # already had .npz extension
-        os.replace(str(saved), str(sp))
+        np.savez_compressed(str(sp.with_suffix("")), **new_data)
     except Exception as e:
-        # Clean up temp file on failure
-        for p in [tmp_path, tmp_path + ".npz"]:
-            if os.path.exists(p):
-                os.remove(p)
         print(f"  [ERROR] Failed to write {sp.name}: {e}")
         continue
 
