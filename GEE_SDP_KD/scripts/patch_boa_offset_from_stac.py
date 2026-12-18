@@ -147,20 +147,84 @@ def _load_stac_item_json(granule_dir: Path) -> Optional[dict]:
     return None
 
 
-def _query_stac_api(item_id: str, stac_base: str) -> Optional[dict]:
-    """Query Element84 STAC API for one item by ID.  Returns the item dict or None."""
+import re as _re
+
+# Matches granule names like S2A_MSI_REFLECTANCE_T43PGS_20250603
+# or any name containing T<2digit><letter><2digit><2letter>_<8digits>
+_GRANULE_RE = _re.compile(
+    r"T(?P<mgrs>[0-9]{2}[A-Z][A-Z]{2})_(?P<date>[0-9]{8})$",
+    _re.IGNORECASE,
+)
+
+# Cache: (mgrs, date_str) → Optional[bool]
+_stac_cache: dict = {}
+
+
+def _parse_granule_name(granule_name: str):
+    """Return (mgrs, date_str YYYYMMDD) parsed from the granule folder name, or (None, None)."""
+    m = _GRANULE_RE.search(granule_name)
+    if m:
+        return m.group("mgrs").upper(), m.group("date")
+    return None, None
+
+
+def _query_stac_by_tile_date(mgrs: str, date_str: str, stac_base: str) -> Optional[bool]:
+    """
+    Search the Element84 STAC API for a sentinel-2-l2a item matching the MGRS
+    tile and acquisition date, and return the boa_offset_applied flag.
+
+    Uses the /search endpoint with s2:mgrs_tile + datetime filters.
+    Returns True/False if the flag is found, None otherwise.
+    """
     global _stac_query_count
     if _stac_query_count >= args.max_stac_queries:
         return None
+
+    cache_key = (mgrs, date_str)
+    if cache_key in _stac_cache:
+        return _stac_cache[cache_key]
+
     try:
         import urllib.request
-        url = f"{stac_base}/collections/{COLLECTION}/items/{item_id}"
-        req = urllib.request.Request(url, headers={"Accept": "application/json"})
+
+        # Build the date range: the acquisition date only (next day as end)
+        y, mo, d = int(date_str[:4]), int(date_str[4:6]), int(date_str[6:8])
+        date_obj  = dt.date(y, mo, d)
+        date_next = date_obj + dt.timedelta(days=1)
+        datetime_param = f"{date_obj.isoformat()}T00:00:00Z/{date_next.isoformat()}T00:00:00Z"
+
+        payload = json.dumps({
+            "collections": [COLLECTION],
+            "datetime":    datetime_param,
+            "query":       {"s2:mgrs_tile": {"eq": mgrs}},
+            "fields":      {"include": [f"properties.{BOA_FLAG_KEY}"]},
+            "limit":       1,
+        }).encode()
+
+        url = f"{stac_base}/search"
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            method="POST",
+        )
         with urllib.request.urlopen(req, timeout=15) as resp:
             _stac_query_count += 1
-            return json.loads(resp.read().decode())
+            result = json.loads(resp.read().decode())
+
+        features = result.get("features") or result.get("items") or []
+        flag = None
+        if features:
+            props = features[0].get("properties", {})
+            if BOA_FLAG_KEY in props:
+                flag = bool(props[BOA_FLAG_KEY])
+
+        _stac_cache[cache_key] = flag
+        return flag
+
     except Exception:
         _stac_query_count += 1
+        _stac_cache[cache_key] = None
         return None
 
 
@@ -173,19 +237,19 @@ def _boa_flag(granule_dir: Path, granule_name: str) -> Optional[bool]:
         False  — offset still present; this script should apply it.
         None   — flag not found (skip; pipeline data-driven fallback handles it).
     """
-    # 1. Try local JSON
+    # 1. Try local JSON (if download script saved it)
     item = _load_stac_item_json(granule_dir)
     if item is not None:
         props = item.get("properties", {})
         if BOA_FLAG_KEY in props:
             return bool(props[BOA_FLAG_KEY])
 
-    # 2. Query STAC API
-    item = _query_stac_api(granule_name, args.stac_url)
-    if item is not None:
-        props = item.get("properties", {})
-        if BOA_FLAG_KEY in props:
-            return bool(props[BOA_FLAG_KEY])
+    # 2. Parse MGRS tile + date from folder name and search the STAC API
+    mgrs, date_str = _parse_granule_name(granule_name)
+    if mgrs and date_str:
+        flag = _query_stac_by_tile_date(mgrs, date_str, args.stac_url)
+        if flag is not None:
+            return flag
 
     return None   # unknown
 
