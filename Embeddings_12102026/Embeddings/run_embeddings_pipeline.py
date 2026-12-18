@@ -42,7 +42,7 @@ import Embeddings_Generation as emb_gen  # noqa: E402
 
 S3_ENDPOINT   = "https://s3.object.webwerksvmx.com"
 S3_BUCKET     = "vaassarlabs"
-S3_PREFIX     = "Embeddings_testing/Embeddings_12102026/Embeddings_IN/Embeddings_MH/District"
+S3_PREFIX     = "Embeddings_testing/Embeddings_12102026/District"
 S3_ACCESS_KEY = os.environ.get("S3_ACCESS_KEY", "K-B1UOFELh9FPLDWWNxvv911xvZDwHEI")
 S3_SECRET_KEY = os.environ.get("S3_SECRET_KEY", "fEYnYAMZywE7TQq6ePr6XEWimuf9l5Hj")
 
@@ -50,10 +50,10 @@ PARALLEL_JOBS = 2
 
 # MLflow Config  (model weights download)
 
-MLFLOW_TRACKING_URI  = "https://artifacts.vassarlabs.com/api/v4/projects/60/ml/mlflow"
-MLFLOW_MODEL_NAME    = "Embeddings"
-MLFLOW_MODEL_VERSION = "1.0.1"
-WEIGHTS_DOWNLOAD_DIR = "/home/praneeth/data/deployment/Embeddings_12102026/Weights/"
+#MLFLOW_TRACKING_URI  = "https://artifacts.vassarlabs.com/api/v4/projects/60/ml/mlflow"
+#MLFLOW_MODEL_NAME    = "Embeddings"
+#MLFLOW_MODEL_VERSION = "1.0.1"
+#WEIGHTS_DOWNLOAD_DIR = "/home/praneeth/data/deployment/Embeddings_12102026/Weights/"
 
 
 # Shared Settings Applied to every job
@@ -64,7 +64,7 @@ BASE_CONFIG = dict(
     ACTIVE_MODALITIES = dict(S1  = True, S2 = True, ERA5 = True, SRTM = True, DYNAMIC_WORLD = False, ),
 
     # Path of Pre-Trained model & GEE Project ID
-    WEIGHTS     = "/home/jovyan/data/deployment/Embeddings_12102026/Weights/best.pt",
+    WEIGHTS     = "/home/praneeth/data/deployment/vassarml/weights/sdp_best_e0096.pt",
     GEE_PROJECT = "mh-classification-embeddingsv1",
 
     # local output directory and it gets deleted locally at the last
@@ -88,19 +88,11 @@ BASE_CONFIG = dict(
 
 DISTRICT_JOBS = [
     dict(
-        district        = "Ch.Sambhajinagar",
-        shp_path        = "/home/praneeth/data/deployment/IN/MH/MH_District_wise_shp/Ch_Sambhajinagar.shp",
+        district        = "Akola",
+        shp_path        = "/home/praneeth/data/deployment/IN/MH/MH_District_wise_shp/Akola.shp",
         district_column = "dtname",
-        start_month     = "2026-06",
+        start_month     = "2025-06",
         n_months        = 5,
-    ),
-    
-    dict(
-        district        = "Ch.Sambhajinagar",
-        shp_path        = "/home/praneeth/data/deployment/IN/MH/MH_District_wise_shp/Ch_Sambhajinagar.shp",
-        district_column = "dtname",
-        start_month     = "2026-06",
-        n_months        = 7,
     )
     # Add more entries here as needed
 ]
@@ -458,13 +450,12 @@ def main():
     logger.info(f"S3        : {S3_ENDPOINT}  bucket={S3_BUCKET}")
     logger.info(f"Prefix    : {S3_PREFIX}")
 
-    # Download model weights from GitLab MLflow
-    try:
-        weights_path = _download_weights(logger)
-    except Exception as e:
-        logger.error(f"[FAIL] Could not download model weights: {e}")
+    # Use model weights directly from the configured local path
+    weights_path = Path(BASE_CONFIG["WEIGHTS"])
+    if not weights_path.is_file():
+        logger.error(f"[FAIL] Model weights not found: {weights_path}")
         sys.exit(1)
-    BASE_CONFIG["WEIGHTS"] = str(weights_path)
+    logger.info(f"[weights] Using local model: {weights_path}")
 
     failed = []
 
@@ -488,11 +479,6 @@ def main():
     if failed:
         logger.error(f"Failed  : {failed}")
 
-    # Delete downloaded weights
-    logger.info("[weights] Removing downloaded weights file")
-    if weights_path.exists():
-        weights_path.unlink()
-        logger.info(f"  Deleted: {weights_path}")
 
     # Upload main logs folder to S3
     log_dir = Path(BASE_CONFIG["OUTPUT_DIR"]) / "logs"
