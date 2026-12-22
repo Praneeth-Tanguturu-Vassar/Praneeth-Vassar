@@ -208,11 +208,14 @@ if _dc_path_raw and _india_root:
     if not district_entries:
         raise ValueError("districts_config loaded but no enabled districts with existing Sentinel2 found.")
 
+    _wc_global = str(district_entries[0]["worldcover"]) if district_entries[0]["worldcover"] \
+                 else "(NDVI fallback)"
     print(f"  Mode          : MULTI-DISTRICT ({len(district_entries)} district(s))")
+    print(f"  WorldCover    : {_wc_global}")
+    print(f"  {'District':<40}  S2  S1")
+    print(f"  {'-'*40}  --  --")
     for _e in district_entries:
-        _wc_label = str(_e["worldcover"]) if _e["worldcover"] else "(NDVI fallback)"
-        print(f"    {_e['name']:40s}  S2={_e['s2_root'].split('/')[-2]}  "
-              f"S1={'✓' if _e['s1_root'] else '✗'}  WC={_wc_label}")
+        print(f"    {_e['name']:<40}  ✓   {'✓' if _e['s1_root'] else '✗'}")
 
 else:
     # Single-district fallback (backward compatible)
@@ -264,13 +267,9 @@ n_months    = gee_cfg.get("n_months", 12)
 cache_cfg   = c.get("cache", {})
 cache_dir   = Path(cache_cfg.get("dir", "data/shared_cache"))
 
-print(f"  S2 root       : {s2_root}")
-print(f"  S1 root       : {s1_root or '(not set)'}")
 print(f"  Output dir    : {out_dir}")
-print(f"  District      : {district}")
 print(f"  Sub-tile px   : {sub_tile_px}")
-print(f"  WorldCover    : {worldcover_path or '(not set — NDVI quartile fallback)'}")
-print(f"  Crop years  : {crop_years}")
+print(f"  Crop years    : {crop_years}")
 print(f"  Start month : {start_month:02d}")
 print(f"  N months    : {n_months}")
 print(f"  Cache dir   : {cache_dir}")
@@ -498,6 +497,17 @@ print(f"  Will stop after     : {MAX_SHARDS} tiles with real S2 data (skips 100%
 print(f"  Mode                : {'REPROCESS (overwrite existing, target 80)' if args.reprocess else 'NORMAL (skip valid existing, target 120)'}")
 print(f"  Pixels per shard    : {PIXELS_PER_SHARD}  (random sample from {sub_tile_px*sub_tile_px:,} px/block)")
 print(f"  Total training px   : {MAX_SHARDS * PIXELS_PER_SHARD:,}  (target)")
+
+# Sub-tile count per district
+_dist_tile_count: dict = {}
+for _tp in TilePlan:
+    _dn = granule_to_district.get(_tp["granule_key"], "unknown")
+    _dist_tile_count[_dn] = _dist_tile_count.get(_dn, 0) + 1
+print(f"\n  Sub-tiles per district  (target shards in brackets):")
+for _dn, _cnt in sorted(_dist_tile_count.items()):
+    _ms = next((e["max_shards"] for e in district_entries if e["name"] == _dn), MAX_SHARDS)
+    print(f"    {_dn:<40}  {_cnt:>6,} sub-tiles  → max {_ms} shards")
+
 print("SECTION 6: ✓ Tile plan ready\n")
 
 
