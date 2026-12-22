@@ -148,30 +148,111 @@ if "sdp" not in c:
         f"Config '{args.config}' has no 'sdp:' section.\n"
         "Add a 'sdp:' block — see configs/kd_sdp.yaml for the template."
     )
+import json as _json
 sdp_cfg = c["sdp"]
 
-s2_root  = args.s2_root  or sdp_cfg.get("s2_root")
-s1_root  = args.s1_root  or sdp_cfg.get("s1_root")
-out_dir  = Path(args.out_dir or sdp_cfg.get("out_dir", "data/sdp_shards"))
-district = sdp_cfg.get("district", "unknown")
+out_dir     = Path(args.out_dir or sdp_cfg.get("out_dir", "data/sdp_shards"))
 sub_tile_px = int(sdp_cfg.get("sub_tile_px", 256))
 
-# WorldCover path — optional. If set and exists, enables class-based stratified
-# pixel sampling matching Rajesh's GEE proportions. Falls back to NDVI quartiles
-# if not set or the file is missing.
-_wc_raw = sdp_cfg.get("worldcover_path")
-if _wc_raw:
-    worldcover_path = Path(_wc_raw)
-    if not worldcover_path.exists():
-        print(f"  [WARNING] worldcover_path={worldcover_path} not found — will use NDVI quartile fallback")
-        worldcover_path = None
-else:
-    worldcover_path = None
+# ---------------------------------------------------------------------------
+# Multi-district mode: load districts_config JSON and build (s2_root, s1_root,
+# district_name, worldcover_path, max_shards) entries for each enabled district.
+# Single-district fallback: use s2_root / s1_root directly from config / CLI.
+# ---------------------------------------------------------------------------
+_dc_path_raw = sdp_cfg.get("districts_config")
+_india_root  = sdp_cfg.get("india_root")
 
-if not s2_root:
-    raise ValueError("sdp.s2_root is required. Set it in configs/kd_sdp.yaml or pass --s2-root.")
-if not s1_root:
-    print("  [WARNING] sdp.s1_root not set — S1 bands will be NaN in all shards.")
+district_entries: list = []   # list of dicts: name, s2_root, s1_root, worldcover, max_shards
+
+if _dc_path_raw and _india_root:
+    _dc_path = Path(_dc_path_raw)
+    if not _dc_path.is_absolute():
+        _dc_path = config_path.parent / _dc_path   # relative to configs/
+    if not _dc_path.exists():
+        raise FileNotFoundError(f"districts_config not found: {_dc_path}")
+
+    with open(_dc_path) as _fh:
+        _dc = _json.load(_fh)
+
+    _state      = _dc.get("state", "AP")
+    _s2_sub     = _dc.get("s2_subfolder", "Sentinel2")
+    _s1_sub     = _dc.get("s1_subfolder", "SENTINEL1")
+    _state_root = Path(_india_root) / _state
+
+    _wc_yaml = sdp_cfg.get("worldcover_path")  # YAML fallback WorldCover
+
+    for _d in _dc["districts"]:
+        if not _d.get("enabled", True):
+            continue
+        _s2 = _state_root / _d["name"] / _s2_sub
+        _s1 = _state_root / _d["name"] / _s1_sub
+        if not _s2.exists():
+            print(f"  [WARN] Sentinel2 not found for {_d['name']}: {_s2} — skipping")
+            continue
+        # WorldCover: per-district > YAML fallback > None (NDVI quartile)
+        _wc_raw = _d.get("worldcover") or _wc_yaml
+        _wc = None
+        if _wc_raw:
+            _wc = Path(_wc_raw)
+            if not _wc.exists():
+                print(f"  [WARN] worldcover not found for {_d['name']}: {_wc} — NDVI fallback")
+                _wc = None
+        district_entries.append(dict(
+            name       = _d["name"],
+            s2_root    = str(_s2),
+            s1_root    = str(_s1) if _s1.exists() else None,
+            worldcover = _wc,
+            max_shards = _d.get("max_shards", 150),
+        ))
+
+    if not district_entries:
+        raise ValueError("districts_config loaded but no enabled districts with existing Sentinel2 found.")
+
+    print(f"  Mode          : MULTI-DISTRICT ({len(district_entries)} district(s))")
+    for _e in district_entries:
+        _wc_label = str(_e["worldcover"]) if _e["worldcover"] else "(NDVI fallback)"
+        print(f"    {_e['name']:40s}  S2={_e['s2_root'].split('/')[-2]}  "
+              f"S1={'✓' if _e['s1_root'] else '✗'}  WC={_wc_label}")
+
+else:
+    # Single-district fallback (backward compatible)
+    s2_root  = args.s2_root or sdp_cfg.get("s2_root")
+    s1_root  = args.s1_root or sdp_cfg.get("s1_root")
+    district = sdp_cfg.get("district", "unknown")
+    if not s2_root:
+        raise ValueError(
+            "No s2 source configured. Either set sdp.india_root + sdp.districts_config "
+            "(multi-district) or sdp.s2_root (single-district) in the config."
+        )
+    if not s1_root:
+        print("  [WARNING] sdp.s1_root not set — S1 bands will be NaN in all shards.")
+
+    _wc_raw = sdp_cfg.get("worldcover_path")
+    _wc     = None
+    if _wc_raw:
+        _wc = Path(_wc_raw)
+        if not _wc.exists():
+            print(f"  [WARNING] worldcover_path={_wc} not found — NDVI quartile fallback")
+            _wc = None
+
+    district_entries.append(dict(
+        name       = district,
+        s2_root    = s2_root,
+        s1_root    = s1_root,
+        worldcover = _wc,
+        max_shards = None,   # use MAX_SHARDS from CLI / mode
+    ))
+    print(f"  Mode          : SINGLE-DISTRICT ({district})")
+
+# Convenience aliases used by legacy code paths further down
+s2_root        = district_entries[0]["s2_root"]
+s1_root        = district_entries[0]["s1_root"]
+district       = "+".join(e["name"] for e in district_entries)
+worldcover_path = district_entries[0]["worldcover"]   # printed in Section 3 summary
+
+# district_name → WorldCover Path (or None).  Used in _process_one_tile to pick
+# the correct WorldCover file per granule when multiple districts are active.
+district_to_worldcover: dict = {e["name"]: e["worldcover"] for e in district_entries}
 
 # --- training: section (for year/month) ---
 gee_cfg     = c.get("gee", {})
@@ -234,21 +315,40 @@ scan_start = dt.date(_y0, _m0, 1)
 scan_end   = dt.date(_y1, _m1, 1)
 
 print(f"  Scan range: {scan_start} → {scan_end}")
-print()
-print("  Scanning S2 ...")
-s2_idx = scan_s2_dir(str(s2_root), scan_start, scan_end)
 
-print()
-print("  Scanning S1 ...")
-s1_idx = scan_s1_dir(str(s1_root), scan_start, scan_end) if s1_root else []
+# Scan all enabled districts and merge their S2/S1 indices.
+# granule_to_district maps each granule key → district name so the NPZ
+# metadata records the correct district per shard.
+s2_idx: dict = {}                  # merged {date_str: {granule_key: {band: path}}}
+s1_idx: list = []                  # merged [(date_str, pols), ...]
+granule_to_district: dict = {}     # granule_key → district name
+
+for _entry in district_entries:
+    _dname = _entry["name"]
+    print(f"\n  Scanning {_dname} ...")
+
+    print(f"    S2: {_entry['s2_root']}")
+    _partial_s2 = scan_s2_dir(_entry["s2_root"], scan_start, scan_end)
+    for _date, _prods in _partial_s2.items():
+        s2_idx.setdefault(_date, {}).update(_prods)
+        for _gkey in _prods:
+            granule_to_district[_gkey] = _dname
+
+    if _entry["s1_root"]:
+        print(f"    S1: {_entry['s1_root']}")
+        _partial_s1 = scan_s1_dir(_entry["s1_root"], scan_start, scan_end)
+        s1_idx.extend(_partial_s1)
+    else:
+        print(f"    S1: (not set) — S1 bands will be NaN for {_dname}")
 
 n_s2_dates = len(s2_idx)
 n_s1_dates = len(set(d for d, _ in s1_idx))
 print()
-print(f"  S2: {n_s2_dates} unique dates found")
-print(f"  S1: {n_s1_dates} unique dates found")
+print(f"  Total S2 unique dates : {n_s2_dates}  (across {len(district_entries)} district(s))")
+print(f"  Total S1 unique dates : {n_s1_dates}")
+print(f"  Granules indexed      : {len(granule_to_district)}")
 if n_s2_dates == 0:
-    print("\n  [WARNING] No S2 files found. Check sdp.s2_root in the config.")
+    print("\n  [WARNING] No S2 files found. Check india_root / districts_config in the config.")
     print("  Continuing — shards will be NaN for all S2 bands.")
 print("SECTION 5: ✓ Directories scanned\n")
 
@@ -351,9 +451,15 @@ for granule_key, ref_path in sorted(granule_refs.items()):
                 crs=src_crs,
             ))
 
-# --reprocess targets 80 shards (refresh existing set); normal run targets 120 (build fresh set)
-# CLI --max-shards overrides both defaults
-MAX_SHARDS       = args.max_shards if args.max_shards is not None else (80 if args.reprocess else 120)
+# Multi-district: sum per-district max_shards (e.g. 2 districts × 150 = 300 total).
+# Single-district fallback: 80 (reprocess) or 120 (normal).
+# CLI --max-shards always wins.
+_default_max = (
+    sum(e["max_shards"] for e in district_entries if e["max_shards"] is not None)
+    if len(district_entries) > 1
+    else (80 if args.reprocess else 120)
+)
+MAX_SHARDS       = args.max_shards if args.max_shards is not None else _default_max
 PIXELS_PER_SHARD = 1024  # pixels randomly sampled per shard (hardcoded)
 
 # WorldCover class codes → target pixel count per shard.
@@ -695,10 +801,13 @@ def _process_one_tile(tile_num: int, tile: dict) -> str:
         _rng = np.random.default_rng(seed=tile_num)
         _used_wc = False
 
-        if worldcover_path is not None:
+        # Pick WorldCover file for this tile's district (multi-district aware)
+        _tile_district = granule_to_district.get(tile["granule_key"], list(district_to_worldcover)[0])
+        _tile_wc_path  = district_to_worldcover.get(_tile_district)
+        if _tile_wc_path is not None:
             # Read WorldCover class (nearest-neighbour) for this sub-tile extent.
             # _read_wc uses the thread-local DS cache, so reads run fully in parallel.
-            wc_grid = _read_wc(str(worldcover_path), wgs84_tf, (H, W),
+            wc_grid = _read_wc(str(_tile_wc_path), wgs84_tf, (H, W),
                                _Resampling.nearest, src_nodata=0)
             if wc_grid is not None:
                 # wc_flat: (N,) WorldCover code per original pixel (before NaN filtering)
@@ -791,7 +900,7 @@ def _process_one_tile(tile_num: int, tile: dict) -> str:
         latlon=latlon,
         months=months,
         crop_year=np.array(year),
-        district=np.array(district),
+        district=np.array(granule_to_district.get(tile["granule_key"], district)),
         dates=np.array([s["date"] for s in slots_yr]),
         tile_id=np.array(tile_id),
     )

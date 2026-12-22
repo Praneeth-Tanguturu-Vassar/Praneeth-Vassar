@@ -17,10 +17,10 @@ paths:
 
   # Directory containing NPZ training shards prepared by prepare_sdp_geotiff.py.
   # Each .npz must have keys: x (N,T,17), dw (N,T), latlon (N,2), months (N,T)
-  sdp_data_dir: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/outputV2/sdp_shards"
+  sdp_data_dir: "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/combined_sdp_shards"
 
   # Where training outputs (checkpoints, logs) are saved.
-  run_dir: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/outputV2/runs/kd_nandyal_a4000"
+  run_dir: "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/runs/kd_nandyal_a4000"
 
 
 # -----------------------------------------------------------------------------
@@ -29,7 +29,7 @@ paths:
 # climate/terrain values come from the SAME source (reduces domain gap).
 # -----------------------------------------------------------------------------
 cache:
-  dir: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/outputV2/shared_cache"
+  dir: "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/shared_cache"
   # ERA5 → .../output/shared_cache/era5/
   # SRTM → .../output/shared_cache/srtm/
 
@@ -38,20 +38,31 @@ cache:
 # SDP student data preparation — prepare_sdp_geotiff.py
 # -----------------------------------------------------------------------------
 sdp:
-  # Root of the S2 GeoTIFF tree.
-  # Expected layout: {s2_root}/{year}/{month:02d}/{day:02d}/{granule}/B02.tif, ...SCL.tif
-  s2_root: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/Sentinel2"
+  # ---------------------------------------------------------------------------
+  # Multi-district mode (RECOMMENDED)
+  # ---------------------------------------------------------------------------
+  # Machine-specific root containing India/AP/Nandyal/Sentinel2, etc.
+  # Change this path when running on a different machine (vassarml vs agri-cluster).
+  india_root: "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India"
 
-  # Root of the S1 GeoTIFF tree.
-  # Supports TWO layouts (auto-detected):
-  #   Standard : {s1_root}/{year}/{month}/{day}/{granule}/VV.tif, VH.tif
-  #   SDP      : {s1_root}/C-SAR/L1/VV/{year}/{month}/{day}/{granule}/*.tif
-  #              {s1_root}/C-SAR/L1/VH/{year}/{month}/{day}/{granule}/*.tif
-  s1_root: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/SENTINEL1"
+  # JSON file listing which AP districts to include.
+  # Path relative to this config file, or absolute.
+  # Edit configs/districts_ap.json to enable/disable districts.
+  # s2_root = india_root / state / district_name / s2_subfolder  (auto-built)
+  districts_config: "configs/districts_ap.json"
+
+  # ---------------------------------------------------------------------------
+  # Single-district fallback (used only when districts_config is NOT set)
+  # ---------------------------------------------------------------------------
+  # s2_root: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/Sentinel2"
+  # s1_root: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/SENTINEL1"
+  # district: "nandyal"
 
   # Where the student NPZ shards are saved (input to kd_train.py student side).
+  # All districts write shards to the same folder (tile_id includes MGRS code
+  # so there are no filename conflicts between districts).
   # Must match paths.sdp_data_dir above.
-  out_dir: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/outputV2/sdp_shards"
+  out_dir: "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/combined_sdp_shards"
 
   # Sub-tile size (pixels). Each S2 granule is split into NxN pixel blocks.
   # Each block → one NPZ shard with N = sub_tile_px^2 pixels.
@@ -64,9 +75,6 @@ sdp:
   #   256 → 65,536 px/shard  ✗ will timeout
   #   1024→ 1M px/shard      ✗ will fail immediately
   sub_tile_px: 64
-
-  # District / region name written into the NPZ metadata (optional).
-  district: "nandyal"
 
   # Fetch ERA5 (bands 12-13) from the Open-Meteo API and SRTM (bands 14-15) from
   # AWS Terrarium during SDP shard prep (false = recommended). These are the SAME
@@ -208,7 +216,7 @@ gee:
   project: "mh-classification-embeddingsv2"
 
   # Where GEE shards are saved (same format as sdp_data_dir above)
-  out_dir: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/outputV2/gee_shards"
+  out_dir: "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/gee_shards"
 
   # Crop years to extract (first calendar year of each crop year)
   crop_years: [2025]
