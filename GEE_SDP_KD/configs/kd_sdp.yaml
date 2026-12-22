@@ -68,11 +68,19 @@ sdp:
   # District / region name written into the NPZ metadata (optional).
   district: "nandyal"
 
-  # Skip fetching ERA5 and SRTM from Open-Meteo / AWS Terrarium during SDP shard prep.
-  # ERA5 (bands 12-13) and SRTM (bands 14-15) are overridden from GEE shards at
-  # training time (paired_store.py), so fetching them here is wasted work.
-  # Bands 12-15 will be NaN in SDP shards — this is intentional and expected.
-  skip_era5_srtm: true
+  # Fetch ERA5 (bands 12-13) from the Open-Meteo API and SRTM (bands 14-15) from
+  # AWS Terrarium during SDP shard prep (false = recommended). These are the SAME
+  # sources the student uses at inference time, so this eliminates the training/
+  # inference gap for climate and terrain bands. The teacher still fetches
+  # ERA5 + SRTM from GEE (no change there).
+  # Setting true leaves bands 12-15 as NaN (old behaviour — now deprecated).
+  skip_era5_srtm: false
+
+  # API failure handling: failed ERA5 / SRTM fetches are queued and retried at the
+  # end of the run. Exit with error if this many tiles still have NaN bands after
+  # all retry rounds. api_retry_rounds controls how many end-of-run passes to make.
+  api_fail_threshold: 20
+  api_retry_rounds: 3
 
   # ESA WorldCover v200 GeoTIFF for stratified pixel sampling.
   # Download with: python scripts/export_worldcover.py --config configs/kd_sdp.yaml --out data/worldcover_nandyal.tif
@@ -89,7 +97,7 @@ training:
   device:              "cuda"    # RTX A4000 (16 GB) — force CUDA
   epochs:              100       # 2× Rajesh (more data, more epochs)
   batch_size:          512       # RTX A4000 16 GB: 4× Rajesh batch → higher GPU util
-  num_workers:         4         # parallel data-loading workers (agri-cluster has many cores)
+  num_workers:         8         # parallel data-loading workers (agri-cluster has many cores)
   max_sequence_length: 72        # max timesteps — matches teacher checkpoint (24 months × 3 dekads)
   warmup_frac:         0.05      # fraction of total steps for LR warmup
   max_shards:          400       # max NPZ shard pairs to load; --max-shards CLI overrides this
@@ -118,9 +126,9 @@ loss:
   #              Can start at 0 if student = teacher weights + same input.
   #
   # "combined" — cosine_weight * cosine + mse_weight * mse
-  type:           "cosine"
+  type:           "combined"    # was "cosine" — adding MSE forces magnitude match too
   cosine_weight:   1.0          # only used when type=combined
-  mse_weight:      0.0          # only used when type=combined
+  mse_weight:      0.1          # was 0.0 — small MSE nudge to fix scale drift
 
 
 # -----------------------------------------------------------------------------
@@ -130,10 +138,10 @@ loss:
 # -----------------------------------------------------------------------------
 loss_weights:
   mae:       1.0    # MAE reconstruction loss weight
-  bt:        0.5    # Barlow Twins loss weight
+  bt:        1.0    # Barlow Twins loss weight (was 0.5 — doubled to push eff_rank higher, reduce block artifacts)
   curve:     0.2    # Curve (phenology) loss weight
-  kd_start:  2.0    # KD loss weight at epoch 0 (increased to push cosine similarity higher)
-  kd_end:    0.5    # KD loss weight at final epoch (cosine decay; was 0.1)
+  kd_start:  3.0    # KD loss weight at epoch 0 (was 2.0 — stronger teacher supervision early)
+  kd_end:    0.7    # KD loss weight at final epoch (was 0.5 — keep teacher guidance higher at end)
 
 
 # -----------------------------------------------------------------------------
@@ -153,10 +161,10 @@ ssl_window:
 # Gaussian noise to all student encoder weights (once only).
 # -----------------------------------------------------------------------------
 noise_trigger:
-  check_epoch:        10     # apply noise if no improvement in first 10 epochs
-                             # eval runs at epochs 5, 10, 15 ... (eval_every=5)
-                             # if eff_rank gain from ep5→ep10 < min_delta → inject noise
-  eff_rank_min_delta: 0.5    # min eff_rank gain required to skip noise injection
+  check_epoch:        50     # was 10 — single check at ep50 only; with eval_every=5,
+                             # first check fires at ep50 exactly (once). Avoids premature
+                             # noise when eff_rank growth is slow (~0.1-0.2 per 5 epochs).
+  eff_rank_min_delta: 0.1    # was 0.5 — realistic threshold for slow eff_rank growth
   noise_scale:        0.02   # noise = noise_scale * std(param) * N(0,1) per weight
 
 

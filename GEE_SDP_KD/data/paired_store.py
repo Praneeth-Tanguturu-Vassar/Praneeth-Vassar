@@ -14,17 +14,17 @@ Matching strategy:
   - We sort GEE rows by pid to restore the original SDP ordering
   - Only pixels present in BOTH shards are returned (inner join by pid)
 
-Non-optical band override (ERA5, SRTM, DW):
-  SDP has three known domain gaps vs GEE for non-optical bands:
-    - ERA5 (bands 12-13): SDP uses Open-Meteo API which can fail silently (NaN).
-      GEE uses ECMWF/ERA5_LAND/MONTHLY_AGGR which is always available.
-    - SRTM (bands 14-15): SDP uses np.gradient() on AWS Terrarium tiles which
-      overestimates slope by 10-25% vs GEE's ee.Terrain.slope() (Horn's formula).
-    - DW: SDP always stores 9 (missing) — the pipeline never reads DW from any source.
-      GEE uses GOOGLE/DYNAMICWORLD/V1 with real class labels.
-  Fix: at load time, bands 12-15 and dw from the student (SDP) are replaced with
-  the GEE values. S1 (0-1), S2 (2-11) and NDVI (16) remain from SDP because
-  those are what the student sees at inference time.
+Non-optical band handling (ERA5, SRTM, DW):
+  Student (SDP) bands at load time:
+    - ERA5 (bands 12-13): fetched from Open-Meteo API in prepare_sdp_geotiff.py
+      (skip_era5_srtm=false). Same source as the student at inference — no gap.
+    - SRTM (bands 14-15): fetched from AWS Terrarium in prepare_sdp_geotiff.py.
+      Slope computation (np.gradient) differs slightly from GEE's ee.Terrain.slope()
+      (Horn's formula) — an intentional, bridgeable domain gap.
+    - DW: SDP always stores 9 (missing) — no open-source real-time DW source exists.
+      At load time, DW is overridden with GEE's GOOGLE/DYNAMICWORLD/V1 values so
+      the student sees real land-cover signal during KD training.
+  S1 (0-1), S2 (2-11), ERA5 (12-13), SRTM (14-15) and NDVI (16) stay from SDP.
 
 Usage:
     from data.paired_store import PairedPixelDataset, paired_collate_fn
@@ -194,14 +194,15 @@ class PairedPixelDataset(Dataset):
                 gee_mo = np.broadcast_to(gee_mo, (n_gee, T_ref)).copy()
             gee_mo = gee_mo[sort_idx]
 
-            # --- Override SDP ERA5, SRTM, and DW with GEE values ---
-            # Bands 12-13 (ERA5): SDP Open-Meteo API fails for ~13% of shards;
-            #   GEE ECMWF/ERA5_LAND/MONTHLY_AGGR is always complete.
-            # Bands 14-15 (SRTM): SDP np.gradient() overestimates slope 10-25%
-            #   vs GEE ee.Terrain.slope() (Horn's formula). Both use same SRTM source.
-            # DW: SDP always 9 (missing); GEE has real Dynamic World class labels.
-            # NDVI (band 16) stays from SDP — it's derived from SDP's own S2 bands.
-            sdp_x_raw[:, :, 12:16] = gee_x_raw[:, :, 12:16]
+            # --- Override SDP DW with GEE values ---
+            # Bands 12-13 (ERA5): SDP shards now fetch from Open-Meteo API directly
+            #   (skip_era5_srtm=false in config). No GEE override needed.
+            # Bands 14-15 (SRTM): SDP shards now fetch from AWS Terrarium directly.
+            #   Slight slope difference vs GEE ee.Terrain.slope() is an expected
+            #   domain gap the KD learns to bridge.
+            # DW: SDP always stores 9 (missing) — no open-source real-time DW exists.
+            #   Override with GEE's real Dynamic World labels for training signal.
+            # NDVI (band 16) stays from SDP — derived from SDP's own S2 bands.
             sdp_dw = gee_dw.copy()
 
             # --- Band masks (1 = missing) BEFORE normalization ---

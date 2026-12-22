@@ -1,0 +1,265 @@
+# =============================================================================
+# kd_sdp.yaml — Knowledge Distillation Configuration
+# GEE-trained Teacher  →  SDP-adapted Student
+# =============================================================================
+# Edit the 'paths', 'sdp', and 'cache' sections before running.
+# All other values can be used as-is for a first run.
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# File / directory paths — EDIT THESE
+# -----------------------------------------------------------------------------
+paths:
+  # Path to the GEE-trained VGE-2 checkpoint (the teacher).
+  # Expected filename: best_weights_epoch_508.pt  or  base_weights.pt
+  # Place it in the 'weights/' folder.
+  teacher_checkpoint: "/media/vassarml/HDD/Praneeth/Weights/best.pt"
+
+  # Directory containing NPZ training shards prepared by prepare_sdp_geotiff.py.
+  # Each .npz must have keys: x (N,T,17), dw (N,T), latlon (N,2), months (N,T)
+  sdp_data_dir: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/outputV2/sdp_shards"
+
+  # Where training outputs (checkpoints, logs) are saved.
+  run_dir: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/outputV2/runs/kd_nandyal_a4000"
+
+
+# -----------------------------------------------------------------------------
+# Shared API cache — ERA5 and SRTM from Open-Meteo + AWS Terrarium
+# Used by BOTH the GEE teacher pipeline AND the SDP student pipeline so
+# climate/terrain values come from the SAME source (reduces domain gap).
+# -----------------------------------------------------------------------------
+cache:
+  dir: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/outputV2/shared_cache"
+  # ERA5 → .../output/shared_cache/era5/
+  # SRTM → .../output/shared_cache/srtm/
+
+
+# -----------------------------------------------------------------------------
+# SDP student data preparation — prepare_sdp_geotiff.py
+# -----------------------------------------------------------------------------
+sdp:
+  # Root of the S2 GeoTIFF tree.
+  # Expected layout: {s2_root}/{year}/{month:02d}/{day:02d}/{granule}/B02.tif, ...SCL.tif
+  s2_root: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/Sentinel2"
+
+  # Root of the S1 GeoTIFF tree.
+  # Supports TWO layouts (auto-detected):
+  #   Standard : {s1_root}/{year}/{month}/{day}/{granule}/VV.tif, VH.tif
+  #   SDP      : {s1_root}/C-SAR/L1/VV/{year}/{month}/{day}/{granule}/*.tif
+  #              {s1_root}/C-SAR/L1/VH/{year}/{month}/{day}/{granule}/*.tif
+  s1_root: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/SENTINEL1"
+
+  # Where the student NPZ shards are saved (input to kd_train.py student side).
+  # Must match paths.sdp_data_dir above.
+  out_dir: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/outputV2/sdp_shards"
+
+  # Sub-tile size (pixels). Each S2 granule is split into NxN pixel blocks.
+  # Each block → one NPZ shard with N = sub_tile_px^2 pixels.
+  #
+  # CRITICAL: gee_extract.py sends ALL shard pixels to GEE's getInfo() call.
+  # GEE's hard limit is ~5,000-10,000 pixels per getInfo() request.
+  # sub_tile_px MUST be small enough to stay under that limit:
+  #   64  → 4,096  px/shard  ✓ GEE safe (~2-5 sec/shard)
+  #   128 → 16,384 px/shard  ⚠ may timeout on slow GEE days
+  #   256 → 65,536 px/shard  ✗ will timeout
+  #   1024→ 1M px/shard      ✗ will fail immediately
+  sub_tile_px: 64
+
+  # District / region name written into the NPZ metadata (optional).
+  district: "nandyal"
+
+  # Skip fetching ERA5 and SRTM from Open-Meteo / AWS Terrarium during SDP shard prep.
+  # ERA5 (bands 12-13) and SRTM (bands 14-15) are overridden from GEE shards at
+  # training time (paired_store.py), so fetching them here is wasted work.
+  # Bands 12-15 will be NaN in SDP shards — this is intentional and expected.
+  skip_era5_srtm: true
+
+  # ESA WorldCover v200 GeoTIFF for stratified pixel sampling.
+  # Download with: python scripts/export_worldcover.py --config configs/kd_sdp.yaml --out data/worldcover_nandyal.tif
+  # If not set or file missing, falls back to NDVI-quartile stratification.
+  # WorldCover class codes: 10=tree 20=shrub 30=grass 40=crop 50=built 60=bare 80=water 90=wetland
+  worldcover_path: "/media/vassarml/HDD/Praneeth/worldcover_nandyal.tif"
+
+
+# -----------------------------------------------------------------------------
+# Training hyperparameters
+# -----------------------------------------------------------------------------
+training:
+  seed:                42        # random seed (for reproducibility)
+  device:              "cuda"    # RTX A4000 (16 GB) — force CUDA
+  epochs:              100       # 2× Rajesh (more data, more epochs)
+  batch_size:          512       # RTX A4000 16 GB: 4× Rajesh batch → higher GPU util
+  num_workers:         4         # parallel data-loading workers (agri-cluster has many cores)
+  max_sequence_length: 72        # max timesteps — matches teacher checkpoint (24 months × 3 dekads)
+  warmup_frac:         0.05      # fraction of total steps for LR warmup
+  max_shards:          400       # max NPZ shard pairs to load; --max-shards CLI overrides this
+
+
+# -----------------------------------------------------------------------------
+# Optimizer (AdamW)
+# -----------------------------------------------------------------------------
+optimizer:
+  lr:              0.0001       # Rajesh's exact value — kept as-is
+  weight_decay:    0.05
+  betas:           [0.9, 0.95]
+  clip_grad_norm:  1.0          # max gradient norm
+
+
+# -----------------------------------------------------------------------------
+# Distillation loss (KD component — one of the 4 losses)
+# -----------------------------------------------------------------------------
+loss:
+  # "cosine"   — 1 - cosine_similarity (RECOMMENDED)
+  #              Direction-aware, scale-invariant.
+  #              Range [0, 2]. Perfect alignment = 0.
+  #
+  # "mse"      — mean squared error in embedding space
+  #              Sensitive to magnitude differences.
+  #              Can start at 0 if student = teacher weights + same input.
+  #
+  # "combined" — cosine_weight * cosine + mse_weight * mse
+  type:           "cosine"
+  cosine_weight:   1.0          # only used when type=combined
+  mse_weight:      0.0          # only used when type=combined
+
+
+# -----------------------------------------------------------------------------
+# 4-loss weights — combined loss = mae*l_mae + bt*l_bt + curve*l_curve + kd_w*l_kd
+# kd_w decays from kd_start to kd_end over training (cosine schedule).
+# This matches Rajesh's train_ssl.py loss combination exactly.
+# -----------------------------------------------------------------------------
+loss_weights:
+  mae:       1.0    # MAE reconstruction loss weight
+  bt:        0.5    # Barlow Twins loss weight
+  curve:     0.2    # Curve (phenology) loss weight
+  kd_start:  2.0    # KD loss weight at epoch 0 (increased to push cosine similarity higher)
+  kd_end:    0.5    # KD loss weight at final epoch (cosine decay; was 0.1)
+
+
+# -----------------------------------------------------------------------------
+# SSL window config — controls two-view masking for MAE and Barlow Twins
+# -----------------------------------------------------------------------------
+ssl_window:
+  mask_ratio:        0.75   # fraction of observed tokens hidden per view
+  strategy_probs:    [0.2, 0.2, 0.2, 0.2, 0.2]  # random / channel_groups / contiguous / timesteps / optical_blackout
+  view_keep_optical: [0.4, 1.0]   # each view keeps this fraction of optical timesteps
+  view_keep_radar:   [0.5, 1.0]   # each view keeps this fraction of radar timesteps
+
+
+# -----------------------------------------------------------------------------
+# Gaussian noise trigger
+# After check_epoch epochs, if eff_rank has not improved by at least
+# eff_rank_min_delta since the previous eval, apply scale-proportional
+# Gaussian noise to all student encoder weights (once only).
+# -----------------------------------------------------------------------------
+noise_trigger:
+  check_epoch:        10     # apply noise if no improvement in first 10 epochs
+                             # eval runs at epochs 5, 10, 15 ... (eval_every=5)
+                             # if eff_rank gain from ep5→ep10 < min_delta → inject noise
+  eff_rank_min_delta: 0.5    # min eff_rank gain required to skip noise injection
+  noise_scale:        0.02   # noise = noise_scale * std(param) * N(0,1) per weight
+
+
+# -----------------------------------------------------------------------------
+# Student initialization
+# -----------------------------------------------------------------------------
+student:
+  # "teacher" — copy teacher weights into student (warm start)
+  #   Pros: starts with good embeddings, faster convergence
+  #   Cons: initial loss near-zero (non-zero in practice due to SDP≠GEE preprocessing)
+  #
+  # "random"  — Xavier initialization (random start)
+  #   Pros: immediately non-zero loss, clearer learning signal
+  #   Cons: takes longer to converge to good embeddings
+  init: "teacher"
+
+
+# -----------------------------------------------------------------------------
+# Checkpoint saving
+# -----------------------------------------------------------------------------
+checkpointing:
+  save_every:  5     # save a periodic checkpoint every N epochs
+  keep_last:   3     # keep only the last N periodic checkpoints (saves disk space)
+
+
+# -----------------------------------------------------------------------------
+# Logging / print frequency
+# -----------------------------------------------------------------------------
+logging:
+  print_every:     10    # print batch-level metrics every N batches
+  eval_every:       5    # run encoder quality eval every N epochs (0 = disabled)
+  eval_max_pixels: 20000 # 20k pixels sampled per eval (matches dataset scale)
+
+
+# -----------------------------------------------------------------------------
+# GEE extraction (teacher-side data) — used by gee_extract.py
+# -----------------------------------------------------------------------------
+gee:
+  # GEE project — CHANGE THIS. Do NOT use ee-rajeshkatta (personal, will expire).
+  # Use your org project: sustained-pod-261418 or mh-classification-embeddings
+  project: "mh-classification-embeddingsv2"
+
+  # Where GEE shards are saved (same format as sdp_data_dir above)
+  out_dir: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/outputV2/gee_shards"
+
+  # Crop years to extract (first calendar year of each crop year)
+  crop_years: [2025]
+
+  # Time window: June 2025 -> May 2026 (12 months, 36 dekad timesteps)
+  start_month: 6
+  n_months: 12
+
+  # Cloud masking (Cloud Score+, cs_cdf >= threshold means clear pixel)
+  cs_threshold: 0.6
+
+  # Compositing: "dekad" (RECOMMENDED — matches SDP student side)
+  #              "tile_scenes" — chip-level scene ranking (more GEE compute)
+  # Using "dekad" on both GEE and SDP sides minimises artificial domain gap.
+  compositing: "dekad"
+
+  # Tile sampling — NOTE: n_tiles and points_per_tile are NOT used by gee_extract.py.
+  # gee_extract.py works differently: it reads existing SDP shards and extracts GEE
+  # data at ALL those pixel locations (sub_tile_px^2 pixels per shard).
+  # These values would only matter if using the alternate gee/extract.py run_sampled() mode.
+  n_tiles: 1300           # unused by gee_extract.py (kept for reference / alternate mode)
+  points_per_tile: 64     # unused by gee_extract.py (kept for reference / alternate mode)
+  tile_deg: 0.06          # tile size in degrees (~6.7 km)
+
+  # WorldCereal crop labels — keep false for KD (training is label-free)
+  # Set true only if you want richer evaluation metrics (crop accuracy)
+  with_worldcereal: false
+
+  # Parallelism
+  workers: 12             # 3× for faster GEE extraction on multi-core agri-cluster
+  seed: 42
+
+  # Advanced (usually leave as-is)
+  passes_per_month: 3
+  s1_window_days: 5
+  dw_window_days: 5
+  s1_fallback_dates: true
+  dedupe_same_day: true
+  scale: 10.0
+  tile_scale: 4
+  era5_bilinear: true
+  srtm_bilinear: true
+  same_points_across_years: true
+
+
+# -----------------------------------------------------------------------------
+# Region / AOI — used by gee_extract.py
+# -----------------------------------------------------------------------------
+region:
+  # --- Option 1: Bounding box (degrees) — simplest ---
+  # Nandyal district, Andhra Pradesh (covers MGRS tiles T43PG*/T43PH*/T44PK*)
+  bbox: [77.8, 14.8, 80.5, 17.0]
+
+  # --- Option 2: Shapefile with district polygons ---
+  # Comment out bbox and uncomment these when you have a shapefile.
+  # vector: "data/ap_districts.shp"
+  # district_column: "district"        # column in the shapefile with district names
+  # tiles_per_district: 12             # random tiles per district
+  # min_tile_overlap: 0.6              # fraction of tile that must lie inside district
+  # districts:                         # optional: restrict to specific districts
+  #   - "Krishna"
+  #   - "Guntur"

@@ -489,6 +489,16 @@ def _safe_print(*a, **kw):
     with _print_lock:
         print(*a, **kw)
 
+
+# --- Q5: API failure tracking and end-of-run retry ---
+# Tiles whose ERA5 or SRTM fetch fails are queued here and retried after the
+# main loop. If the queue is still >= API_FAIL_THRESHOLD after all retry rounds,
+# the script exits with code 1 (the bands remain NaN in those shards).
+_failed_tile_queue: list = []   # list of (tile_dict, [failure_type_str]) pairs
+_api_fail_lock = _threading.Lock()
+API_FAIL_THRESHOLD = int(sdp_cfg.get("api_fail_threshold", 20))
+API_RETRY_ROUNDS   = int(sdp_cfg.get("api_retry_rounds",   3))
+
 # ERA5 and Terrain are shared across all worker threads.
 # Era5Land.lock (threading.Lock) serializes API fetches so only one thread
 # hits Open-Meteo at a time — prevents 429 rate-limit errors that occurred
@@ -545,6 +555,8 @@ def _process_one_tile(tile_num: int, tile: dict) -> str:
     src_crs = tile["crs"]
     N       = H * W
     verbose = True   # print every tile (skips are fast; processing tiles show detailed stats)
+    _srtm_failed = False    # set True if SRTM API download fails for this tile
+    _era5_failed = False    # set True if any ERA5 month fetch fails for this tile
 
     # Build WGS84 affine — ERA5/SRTM expect lat/lon degrees; blk_tf may be UTM metres.
     _wgs84 = _CRS.from_epsg(4326)
@@ -593,6 +605,7 @@ def _process_one_tile(tile_num: int, tile: dict) -> str:
             x[:, :, 15] = elev_slope[1].ravel()[:, None]
         except Exception as e:
             _safe_print(f"    [WARNING] SRTM failed for {tile_id}: {e} — terrain bands NaN")
+            _srtm_failed = True
 
     p0 = dt.date.fromisoformat(slots_yr[0]["start"])
     era5_cache_tile = {}   # (year, month) → (2, N) float32  — per-tile cache
@@ -636,6 +649,7 @@ def _process_one_tile(tile_num: int, tile: dict) -> str:
                     _safe_print(
                         f"    [WARNING] ERA5 {era5_key}: {e} — climate bands NaN this month")
                     era5_cache_tile[era5_key] = np.full((2, N), np.nan, np.float32)
+                    _era5_failed = True
             e5 = era5_cache_tile[era5_key]
             x[:, t, 12] = e5[0]   # TP (total precipitation)
             x[:, t, 13] = e5[1]   # T2M (2 m air temperature)
@@ -781,6 +795,17 @@ def _process_one_tile(tile_num: int, tile: dict) -> str:
         dates=np.array([s["date"] for s in slots_yr]),
         tile_id=np.array(tile_id),
     )
+
+    # Q5: Track tiles whose ERA5 / SRTM fetch failed so they can be retried
+    # at the end of the run. The NPZ is still written (with NaN bands) so the
+    # shard is not lost — it will be overwritten on a successful retry.
+    if _srtm_failed or _era5_failed:
+        _types = (["SRTM"] if _srtm_failed else []) + (["ERA5"] if _era5_failed else [])
+        with _api_fail_lock:
+            _failed_tile_queue.append((tile, _types))
+            _safe_print(f"    [API FAIL] {tile_id}: {', '.join(_types)} failed — queued for retry "
+                        f"(queue size={len(_failed_tile_queue)}/{API_FAIL_THRESHOLD})")
+
     return "ok"
 
 
@@ -860,6 +885,61 @@ print(f"  Skipped (empty) : {n_empty}  ← all pixels >85% S2 NaN (outside swath
 print(f"  Good shards     : {n_ok + n_skip} / {MAX_SHARDS}")
 print(f"  Elapsed         : {elapsed_total:.1f}s")
 print("SECTION 8: ✓ Tile processing done\n")
+
+
+# =============================================================================
+# SECTION 8.5: END-OF-RUN API RETRY (Q5)
+# Tiles that had transient ERA5 / SRTM failures during the main loop are
+# retried here. The NPZ was written with NaN bands; a successful retry
+# overwrites it with real values. After API_RETRY_ROUNDS passes, any tile
+# that still has NaN bands is reported; if the count reaches API_FAIL_THRESHOLD
+# the script exits with code 1 so CI / cron jobs catch the failure.
+# =============================================================================
+if _failed_tile_queue and not args.dry_run:
+    print("=" * 70)
+    print(f"SECTION 8.5: API RETRY — {len(_failed_tile_queue)} tile(s) have NaN bands")
+    print("=" * 70)
+
+    _orig_reprocess = args.reprocess
+    args.reprocess = True       # force overwrite — existing NPZ has NaN bands
+
+    for _round in range(API_RETRY_ROUNDS):
+        if not _failed_tile_queue:
+            break
+        _retry_batch = list(_failed_tile_queue)
+        _failed_tile_queue.clear()
+        print(f"\n  Round {_round + 1}/{API_RETRY_ROUNDS}: retrying {len(_retry_batch)} tile(s) ...")
+        for _rt, _rt_types in _retry_batch:
+            try:
+                _rs = _process_one_tile(-1, _rt)
+                if _rs not in ("ok", "dry"):
+                    _failed_tile_queue.append((_rt, _rt_types))
+            except Exception as _re:
+                _safe_print(f"    [RETRY ERROR] {_rt.get('tile_id', '?')}: {_re}")
+                _failed_tile_queue.append((_rt, _rt_types))
+        still    = len(_failed_tile_queue)
+        recovered = len(_retry_batch) - still
+        print(f"  Round {_round + 1}: {recovered} recovered, {still} still failing")
+
+    args.reprocess = _orig_reprocess
+
+    if _failed_tile_queue:
+        still_count = len(_failed_tile_queue)
+        print(f"\n  [API RETRY] {still_count} tile(s) still have NaN bands after "
+              f"{API_RETRY_ROUNDS} retry round(s):")
+        for _ft, _ft_types in _failed_tile_queue:
+            print(f"    - {_ft.get('tile_id', '?')}: {', '.join(_ft_types)}")
+        if still_count >= API_FAIL_THRESHOLD:
+            print(f"\n[FATAL] Persistent API failures ({still_count}) >= threshold "
+                  f"({API_FAIL_THRESHOLD}). Aborting so the bad shards are not silently used.")
+            sys.exit(1)
+        else:
+            print(f"  Below threshold ({API_FAIL_THRESHOLD}) — continuing. "
+                  f"Those shards have NaN ERA5/SRTM bands.")
+    else:
+        print("  ✓ All API failures recovered.\n")
+
+    print("SECTION 8.5: ✓ API retry done\n")
 
 
 # =============================================================================
