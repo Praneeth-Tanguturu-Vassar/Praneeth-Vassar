@@ -167,7 +167,7 @@ district_entries: list = []   # list of dicts: name, s2_root, s1_root, worldcove
 if _dc_path_raw and _india_root:
     _dc_path = Path(_dc_path_raw)
     if not _dc_path.is_absolute():
-        _dc_path = config_path.parent / _dc_path   # relative to configs/
+        _dc_path = Path(_PROJECT_ROOT) / _dc_path   # relative to project root
     if not _dc_path.exists():
         raise FileNotFoundError(f"districts_config not found: {_dc_path}")
 

@@ -211,7 +211,7 @@ def main():
     if dc_path_raw and india_root:
         dc_path = _Path(dc_path_raw)
         if not dc_path.is_absolute():
-            dc_path = config_path.parent / dc_path
+            dc_path = _Path(_PROJECT_ROOT) / dc_path
         if not dc_path.exists():
             raise FileNotFoundError(f"districts_config not found: {dc_path}")
         with open(dc_path) as fh:
