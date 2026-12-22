@@ -73,10 +73,15 @@ def scan_matched_stems(sdp_dir: str, gee_dir: str,
     """
     sdp_root = Path(sdp_dir)
     gee_root = Path(gee_dir)
-    gee_stems = {p.stem for p in gee_root.rglob("*.npz")}
-    matched = sorted(
-        p.stem for p in sdp_root.rglob("*.npz") if p.stem in gee_stems
-    )
+    # Auto-detect new district structure: {base}/*/sdp_shards/*.npz + */gee_shards/*.npz
+    # Falls back to legacy flat rglob when the new subdir pattern finds nothing.
+    _sdp_files = list(sdp_root.glob("*/sdp_shards/**/*.npz"))
+    _gee_files = list(gee_root.glob("*/gee_shards/**/*.npz"))
+    if not _sdp_files:
+        _sdp_files = list(sdp_root.rglob("*.npz"))
+        _gee_files = list(gee_root.rglob("*.npz"))
+    gee_stems = {p.stem for p in _gee_files}
+    matched = sorted(p.stem for p in _sdp_files if p.stem in gee_stems)
     if max_shards is not None:
         matched = matched[:max_shards]
     return matched
@@ -110,16 +115,19 @@ class PairedPixelDataset(Dataset):
         gee_root = Path(gee_dir)
 
         # --- Collect matched shard pairs ---
-        sdp_files = sorted(sdp_root.rglob("*.npz"))
+        # Auto-detect new district structure: {base}/*/sdp_shards/*.npz + */gee_shards/*.npz
+        # Falls back to legacy flat rglob.
+        sdp_files = sorted(sdp_root.glob("*/sdp_shards/**/*.npz"))
+        if not sdp_files:
+            sdp_files = sorted(sdp_root.rglob("*.npz"))
         if not sdp_files:
             raise FileNotFoundError(
                 f"\n[PairedPixelDataset] ERROR: No .npz shards found under '{sdp_dir}'.\n"
                 f"  Run prepare_sdp_data.py first."
             )
 
-        # GEE shards may be nested under cy<year>/ subdirectories while SDP shards are flat.
-        # Build a stem → path index so the lookup is structure-agnostic.
-        gee_index = {p.stem: p for p in gee_root.rglob("*.npz")}
+        _gee_files = list(gee_root.glob("*/gee_shards/**/*.npz")) or list(gee_root.rglob("*.npz"))
+        gee_index = {p.stem: p for p in _gee_files}
         print(f"  GEE shards found : {len(gee_index)}")
 
         pairs = []

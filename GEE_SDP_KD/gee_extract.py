@@ -203,7 +203,11 @@ if not SDP_DIR.exists():
         f"  Run prepare_sdp_data.py first to generate SDP shards, then run this script."
     )
 
-sdp_shards = sorted(SDP_DIR.rglob("*.npz"))
+# New district structure: npz_shards/{district}/sdp_shards/*.npz
+# Legacy flat structure: sdp_shards/*.npz — detected by absence of sdp_shards subdir
+sdp_shards = sorted(SDP_DIR.glob("*/sdp_shards/**/*.npz"))
+if not sdp_shards:
+    sdp_shards = sorted(SDP_DIR.rglob("*.npz"))
 if not sdp_shards:
     raise FileNotFoundError(
         f"\n[gee_extract] ERROR: No .npz files found under '{SDP_DIR}'\n"
@@ -239,9 +243,19 @@ def _shard_to_gee(sdp_path: Path, default_year: int) -> tuple:
     Returns:
         (sdp_path, status_str)   status is "skipped", "done", or "empty"
     """
-    # --- Determine output path (mirror SDP directory structure under gee_out_dir) ---
-    rel_path  = sdp_path.relative_to(SDP_DIR)
-    out_path  = Path(cfg.out_dir) / rel_path
+    # --- Determine output path ---
+    # New structure: SDP_DIR/{district}/sdp_shards/{tile}.npz
+    #            → GEE at:  SDP_DIR/{district}/gee_shards/{tile}.npz
+    # Legacy flat: SDP_DIR/{tile}.npz → GEE at: cfg.out_dir/{tile}.npz
+    rel_path = sdp_path.relative_to(SDP_DIR)
+    _parts   = rel_path.parts
+    if len(_parts) >= 2 and _parts[-2] == "sdp_shards":
+        # New district structure
+        _gee_base = SDP_DIR / _parts[0] / "gee_shards"
+    else:
+        # Legacy flat structure
+        _gee_base = Path(cfg.out_dir)
+    out_path = _gee_base / rel_path.name
     if out_path.exists():
         # Integrity check: a truncated/empty write leaves a corrupt NPZ.
         # Try loading it and verifying the required keys before skipping.
@@ -283,22 +297,19 @@ def _shard_to_gee(sdp_path: Path, default_year: int) -> tuple:
         float(lats.max()) + _BBOX_PAD_DEG,
     )
 
-    # --- Override output path: extract_tile builds its own path under cfg.out_dir ---
-    # We set the tile_id to match the SDP shard's relative stem so filenames pair correctly.
-    tile_id = str(rel_path.with_suffix(""))   # e.g. "cy2023/tile_001"
+    # extract_tile writes to: cfg.out_dir / f"{tile_id}.npz"
+    # Point cfg.out_dir at the per-district gee_shards subdir so the file lands in the
+    # right place: npz_shards/{district}/gee_shards/{tile_stem}.npz
+    tile_stem = rel_path.stem   # e.g. "T43PGS__r0012_c0023"
 
-    # Temporarily redirect cfg.out_dir to the gee_shards root so extract_tile saves to
-    # cfg.out_dir/tile_id.npz = gee_shards/cy2023/tile_001.npz
-    # We override out_dir at the config level to avoid creating extra subdirectories.
-    # extract_tile writes to:  Path(cfg.out_dir) / f"cy{year}" / f"{tile_id}{tag}.npz"
-    # So we strip the "cy{year}/" prefix from tile_id:
-    tile_stem = rel_path.stem                  # e.g. "tile_001"
+    from dataclasses import replace as _dc_replace
+    _call_cfg = _dc_replace(cfg, out_dir=str(_gee_base))
 
     result = extract_tile(
         tile_id  = tile_stem,
         bbox     = bbox,
         year     = year,
-        cfg      = cfg,
+        cfg      = _call_cfg,
         points   = points,
         district = district,
     )

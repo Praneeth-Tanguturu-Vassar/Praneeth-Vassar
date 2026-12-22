@@ -680,7 +680,10 @@ def _process_one_tile(tile_num: int, tile: dict) -> str:
     year     = crop_years[0]
     slots_yr = plan_slots(year, start_month, n_months, passes=3) if year != _ref_year else slots
 
-    out_path = out_dir / f"{tile_id}.npz"
+    _dist_name   = granule_to_district.get(tile["granule_key"], "unknown")
+    tile_out_dir = out_dir / _dist_name / "sdp_shards"
+    tile_out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = tile_out_dir / f"{tile_id}.npz"
     if out_path.exists() and not args.reprocess:
         if _is_valid_npz(out_path):
             if verbose:

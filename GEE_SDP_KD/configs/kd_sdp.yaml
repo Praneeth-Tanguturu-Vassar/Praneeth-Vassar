@@ -15,9 +15,10 @@ paths:
   # Place it in the 'weights/' folder.
   teacher_checkpoint: "/media/vassarml/HDD/Praneeth/Weights/best.pt"
 
-  # Directory containing NPZ training shards prepared by prepare_sdp_geotiff.py.
-  # Each .npz must have keys: x (N,T,17), dw (N,T), latlon (N,2), months (N,T)
-  sdp_data_dir: "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/outputV3/sdp_shards"
+  # Base directory for all NPZ shards (new district structure).
+  # Layout: npz_shards/{district}/sdp_shards/*.npz  and  npz_shards/{district}/gee_shards/*.npz
+  # Both sdp.out_dir, gee.out_dir, and sdp_data_dir point here; code adds district subdirs.
+  sdp_data_dir: "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/outputV3/npz_shards"
 
   # Where training outputs (checkpoints, logs) are saved.
   run_dir: "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/outputV3/runs/kd_ap_v1"
@@ -54,9 +55,9 @@ sdp:
 
   # JSON file listing which AP districts to include.
   # Path relative to this config file, or absolute.
-  # Edit configs/districts_ap.json to enable/disable districts.
+  # Edit configs/districts.json to enable/disable districts.
   # s2_root = india_root / state / district_name / s2_subfolder  (auto-built)
-  districts_config: "configs/districts_ap.json"
+  districts_config: "configs/districts.json"
 
   # ---------------------------------------------------------------------------
   # Single-district fallback (used only when districts_config is NOT set)
@@ -65,11 +66,9 @@ sdp:
   # s1_root: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/SENTINEL1"
   # district: "nandyal"
 
-  # Where the student NPZ shards are saved (input to kd_train.py student side).
-  # All districts write shards to the same folder (tile_id includes MGRS code
-  # so there are no filename conflicts between districts).
+  # Base output dir — code writes to {out_dir}/{district_name}/sdp_shards/{tile}.npz
   # Must match paths.sdp_data_dir above.
-  out_dir: "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/outputV3/sdp_shards"
+  out_dir: "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/outputV3/npz_shards"
 
   # Sub-tile size (pixels). Each S2 granule is split into NxN pixel blocks.
   # Each block → one NPZ shard with N = sub_tile_px^2 pixels.
@@ -225,8 +224,8 @@ gee:
   # Use your org project: sustained-pod-261418 or mh-classification-embeddings
   project: "mh-classification-embeddingsv2"
 
-  # Where GEE shards are saved (same format as sdp_data_dir above)
-  out_dir: "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/outputV3/gee_shards"
+  # Base output dir — code writes to {out_dir}/{district_name}/gee_shards/{tile}.npz
+  out_dir: "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/outputV3/npz_shards"
 
   # Crop years to extract (first calendar year of each crop year)
   crop_years: [2025]
