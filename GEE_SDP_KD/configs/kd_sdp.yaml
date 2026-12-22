@@ -98,10 +98,10 @@ sdp:
   api_retry_rounds: 3
 
   # ESA WorldCover v200 GeoTIFF for stratified pixel sampling.
-  # Download with (run from workstation, not agri-cluster):
-  #   python scripts/export_worldcover.py --config configs/kd_sdp.yaml \
-  #       --out /media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/worldcover_ap.tif \
-  #       --bbox 76.7 12.6 84.7 19.9 --scale 30
+  # Download (run from workstation, not agri-cluster):
+  #   python scripts/export_worldcover.py --config configs/kd_sdp.yaml
+  #     --out /media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/worldcover_ap.tif
+  #     --bbox 76.7 12.6 84.7 19.9 --scale 30
   # If not set or file missing, falls back to NDVI-quartile stratification.
   # WorldCover class codes: 10=tree 20=shrub 30=grass 40=crop 50=built 60=bare 80=water 90=wetland
   worldcover_path: "/media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/worldcover_ap.tif"
