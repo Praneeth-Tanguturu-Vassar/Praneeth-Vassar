@@ -39,8 +39,8 @@ import yaml
 ap = argparse.ArgumentParser()
 ap.add_argument("--config", required=True, help="Path to kd_sdp.yaml")
 ap.add_argument("--out",    required=True, help="Output GeoTIFF path")
-ap.add_argument("--scale",  type=int, default=30,
-                help="Export resolution in metres (default 30; AP fits at 30 m, India needs 150 m)")
+ap.add_argument("--scale",  type=int, default=200,
+                help="Export resolution in metres (default 200; GEE caps at 50 MB per request)")
 ap.add_argument("--bbox",   type=float, nargs=4, metavar=("W", "S", "E", "N"),
                 default=[76.7, 12.6, 84.7, 19.9],
                 help="Bounding box W S E N in degrees (default: Andhra Pradesh)")
@@ -52,20 +52,29 @@ with open(args.config) as f:
 bbox    = args.bbox
 project = cfg.get("gee", {}).get("project", "sustained-pod-261418")
 
-# Warn if the requested scale will likely exceed GEE's 32768 px/dim limit
 import math
-w_deg = abs(bbox[2] - bbox[0])
-h_deg = abs(bbox[3] - bbox[1])
-w_px  = math.ceil(w_deg * 111_000 / args.scale)
-h_px  = math.ceil(h_deg * 111_000 / args.scale)
+w_deg   = abs(bbox[2] - bbox[0])
+h_deg   = abs(bbox[3] - bbox[1])
+w_px    = math.ceil(w_deg * 111_000 / args.scale)
+h_px    = math.ceil(h_deg * 111_000 / args.scale)
+est_mb  = w_px * h_px * 2 / 1e6   # ~2 bytes/pixel after GEE overhead
 print(f"  GEE project : {project}")
 print(f"  AOI bbox    : {bbox}  (W, S, E, N)")
-print(f"  Scale       : {args.scale} m  →  estimated {w_px:,} × {h_px:,} pixels")
+print(f"  Scale       : {args.scale} m  →  {w_px:,} × {h_px:,} pixels  (~{est_mb:.0f} MB)")
 print(f"  Output      : {args.out}")
-if w_px > 32768 or h_px > 32768:
-    print(f"\n  ERROR: estimated pixel dimensions ({w_px:,} × {h_px:,}) exceed GEE's 32768 px limit.")
-    min_scale = math.ceil(max(w_deg, h_deg) * 111_000 / 32768)
-    print(f"  Use --scale {min_scale} or larger to fit within the limit.")
+
+# GEE hard limits: 32768 px per dimension AND 50 MB per request (~25 M pixels at 2 B/px)
+_MAX_DIM  = 32_768
+_MAX_PIX  = 25_000_000
+if w_px > _MAX_DIM or h_px > _MAX_DIM:
+    min_scale = math.ceil(max(w_deg, h_deg) * 111_000 / _MAX_DIM)
+    print(f"\n  ERROR: dimensions ({w_px:,} × {h_px:,}) exceed GEE's {_MAX_DIM:,} px/dim limit.")
+    print(f"  Use --scale {min_scale} or larger.")
+    sys.exit(1)
+if w_px * h_px > _MAX_PIX:
+    min_scale = math.ceil(math.sqrt(w_deg * h_deg * 111_000**2 / _MAX_PIX))
+    print(f"\n  ERROR: ~{est_mb:.0f} MB exceeds GEE's 50 MB per-request limit.")
+    print(f"  Use --scale {min_scale} or larger.")
     sys.exit(1)
 
 try:
