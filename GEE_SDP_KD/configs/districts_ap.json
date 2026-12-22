@@ -12,7 +12,7 @@
       "name": "Nandyal",
       "enabled": true,
       "max_shards": 150,
-      "worldcover": "/media/vassarml/HDD/Praneeth/worldcover_nandyal.tif"
+      "worldcover": null
     },
     {
       "name": "Tirupati",

@@ -460,24 +460,24 @@ _default_max = (
     else (80 if args.reprocess else 120)
 )
 MAX_SHARDS       = args.max_shards if args.max_shards is not None else _default_max
-PIXELS_PER_SHARD = 256  # pixels randomly sampled per shard (WorldCover stratified)
+PIXELS_PER_SHARD = 1024  # pixels randomly sampled per shard (WorldCover stratified)
 
 # WorldCover class codes → target pixel count per shard.
 # Proportions from Rajesh's ssl_ap.yaml:
 #   {40:32, 10:6, 20:4, 30:6, 50:4, 60:2, 80:4, 90:2}  (60 pixels / points_per_tile=64)
-# Scaled to PIXELS_PER_SHARD=256:  floor(each_class / 60 × 256), top-up fills deficit.
-# Sum = 256 exactly (crop bumped from 136→136, bare from 8→9 to reach 256).
+# Scaled to PIXELS_PER_SHARD=1024:  floor(each_class / 60 × 1024), top-up fills deficit.
+# Sum = 1024 exactly (tree and grass bumped +1 each to reach 1024).
 _WC_TARGETS: dict = {
-    40: 136,  # Cropland       32/60 × 256 ≈ 136
-    10:  26,  # Tree cover      6/60 × 256 ≈ 26
-    30:  26,  # Grassland       6/60 × 256 ≈ 26
-    20:  17,  # Shrubland       4/60 × 256 ≈ 17
-    50:  17,  # Built-up        4/60 × 256 ≈ 17
-    80:  17,  # Permanent water 4/60 × 256 ≈ 17
-    60:   9,  # Bare / sparse   2/60 × 256 ≈ 9
-    90:   8,  # Wetland         2/60 × 256 ≈ 8
+    40: 546,  # Cropland       32/60 × 1024 ≈ 546
+    10: 103,  # Tree cover      6/60 × 1024 ≈ 103
+    30: 103,  # Grassland       6/60 × 1024 ≈ 103
+    20:  68,  # Shrubland       4/60 × 1024 ≈ 68
+    50:  68,  # Built-up        4/60 × 1024 ≈ 68
+    80:  68,  # Permanent water 4/60 × 1024 ≈ 68
+    60:  34,  # Bare / sparse   2/60 × 1024 ≈ 34
+    90:  34,  # Wetland         2/60 × 1024 ≈ 34
 }
-# Sum: 136+26+26+17+17+17+9+8 = 256
+# Sum: 546+103+103+68+68+68+34+34 = 1024
 _WC_NAMES: dict = {10: "tree", 20: "shrub", 30: "grass", 40: "crop",
                    50: "built", 60: "bare",  80: "water", 90: "wetland"}
 
