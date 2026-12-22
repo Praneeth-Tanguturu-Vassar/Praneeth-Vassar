@@ -17,17 +17,17 @@ paths:
 
   # Directory containing NPZ training shards prepared by prepare_sdp_geotiff.py.
   # Each .npz must have keys: x (N,T,17), dw (N,T), latlon (N,2), months (N,T)
-  sdp_data_dir: "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/combined_sdp_shards"
+  sdp_data_dir: "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/outputV3/sdp_shards"
 
   # Where training outputs (checkpoints, logs) are saved.
-  run_dir: "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/runs/kd_ap_v1"
+  run_dir: "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/outputV3/runs/kd_ap_v1"
 
   # Zarr training store — compiled once from NPZ shards, then reused every run.
   # kd_train.py auto-compiles any new shards on startup (~1 min for 300 shards;
   # subsequent startups take ~2 s to verify the store is up to date).
   # Leave blank ("") to skip Zarr and fall back to loading NPZ shards directly.
   # Requires: pip install zarr numcodecs
-  zarr_path: "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/training.zarr"
+  zarr_path: "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/outputV3/training.zarr"
 
 
 # -----------------------------------------------------------------------------
@@ -69,7 +69,7 @@ sdp:
   # All districts write shards to the same folder (tile_id includes MGRS code
   # so there are no filename conflicts between districts).
   # Must match paths.sdp_data_dir above.
-  out_dir: "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/combined_sdp_shards"
+  out_dir: "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/outputV3/sdp_shards"
 
   # Sub-tile size (pixels). Each S2 granule is split into NxN pixel blocks.
   # Each block → one NPZ shard with N = sub_tile_px^2 pixels.
@@ -226,7 +226,7 @@ gee:
   project: "mh-classification-embeddingsv2"
 
   # Where GEE shards are saved (same format as sdp_data_dir above)
-  out_dir: "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/gee_shards"
+  out_dir: "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/outputV3/gee_shards"
 
   # Crop years to extract (first calendar year of each crop year)
   crop_years: [2025]
