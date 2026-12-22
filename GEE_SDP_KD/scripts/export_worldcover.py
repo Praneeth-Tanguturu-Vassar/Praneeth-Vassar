@@ -5,14 +5,30 @@ Run once before prepare_sdp_geotiff.py to download the WorldCover raster.
 The output GeoTIFF is used for stratified pixel sampling (crop/tree/grass/etc.)
 to match Rajesh's gee/extract.py sampling strategy.
 
+GEE pixel limit: each dimension must be ≤ 32768 px.
+    AP at 10 m  → 89056×81763  ✗ exceeds limit
+    AP at 30 m  → 29685×27254  ✓ fits, good quality
+    India at 100 m → 32745×34410  ✗ just over
+    India at 150 m → 21830×22940  ✓ fits
+
 Usage:
-    python scripts/export_worldcover.py --config configs/kd_sdp.yaml --out data/worldcover_nandyal.tif
+    # Andhra Pradesh at 30 m (recommended — covers all AP districts):
+    python scripts/export_worldcover.py --config configs/kd_sdp.yaml \
+        --out /media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/worldcover_ap.tif \
+        --bbox 76.7 12.6 84.7 19.9 --scale 30
+
+    # India-wide at 150 m:
+    python scripts/export_worldcover.py --config configs/kd_sdp.yaml \
+        --out /media/agri-cluster-1/Expansion_1/GeoAI/Ruman/Embeddings/worldcover_india.tif \
+        --scale 150
 
 WorldCover class codes (ESA/WorldCover/v200):
     10 = Tree cover        20 = Shrubland      30 = Grassland
     40 = Cropland          50 = Built-up        60 = Bare / sparse veg
     70 = Snow / ice        80 = Permanent water  90 = Herbaceous wetland
     95 = Mangroves        100 = Moss / lichen
+
+Note: Run from a machine with internet access (not agri-cluster).
 """
 import argparse
 import sys
@@ -22,20 +38,35 @@ import yaml
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--config", required=True, help="Path to kd_sdp.yaml")
-ap.add_argument("--out",    required=True, help="Output GeoTIFF path (e.g. data/worldcover_nandyal.tif)")
-ap.add_argument("--scale",  type=int, default=10, help="Export resolution in metres (default 10 = native)")
+ap.add_argument("--out",    required=True, help="Output GeoTIFF path")
+ap.add_argument("--scale",  type=int, default=30,
+                help="Export resolution in metres (default 30; AP fits at 30 m, India needs 150 m)")
+ap.add_argument("--bbox",   type=float, nargs=4, metavar=("W", "S", "E", "N"),
+                default=[76.7, 12.6, 84.7, 19.9],
+                help="Bounding box W S E N in degrees (default: Andhra Pradesh)")
 args = ap.parse_args()
 
 with open(args.config) as f:
     cfg = yaml.safe_load(f)
 
-bbox   = cfg.get("region", {}).get("bbox", [77.0, 12.5, 84.5, 20.0])
+bbox    = args.bbox
 project = cfg.get("gee", {}).get("project", "sustained-pod-261418")
 
+# Warn if the requested scale will likely exceed GEE's 32768 px/dim limit
+import math
+w_deg = abs(bbox[2] - bbox[0])
+h_deg = abs(bbox[3] - bbox[1])
+w_px  = math.ceil(w_deg * 111_000 / args.scale)
+h_px  = math.ceil(h_deg * 111_000 / args.scale)
 print(f"  GEE project : {project}")
 print(f"  AOI bbox    : {bbox}  (W, S, E, N)")
-print(f"  Scale       : {args.scale} m")
+print(f"  Scale       : {args.scale} m  →  estimated {w_px:,} × {h_px:,} pixels")
 print(f"  Output      : {args.out}")
+if w_px > 32768 or h_px > 32768:
+    print(f"\n  ERROR: estimated pixel dimensions ({w_px:,} × {h_px:,}) exceed GEE's 32768 px limit.")
+    min_scale = math.ceil(max(w_deg, h_deg) * 111_000 / 32768)
+    print(f"  Use --scale {min_scale} or larger to fit within the limit.")
+    sys.exit(1)
 
 try:
     import ee
@@ -43,7 +74,7 @@ try:
     print("  GEE initialized ✓")
 except Exception as e:
     print(f"  GEE init failed: {e}")
-    print("  Run: earthengine authenticate")
+    print("  Run: earthengine authenticate  (and run from a machine with internet)")
     sys.exit(1)
 
 try:
@@ -61,17 +92,31 @@ wc = ee.ImageCollection("ESA/WorldCover/v200").first().select("Map").clip(aoi)
 out_path = Path(args.out)
 out_path.parent.mkdir(parents=True, exist_ok=True)
 
-print("  Downloading WorldCover GeoTIFF (this may take a few minutes) ...")
-geemap.ee_export_image(
-    wc,
-    filename=str(out_path),
-    scale=args.scale,
-    region=aoi,
-    file_per_band=False,
-)
+# Remove stale/empty file from a previous failed attempt
+if out_path.exists() and out_path.stat().st_size < 1024:
+    out_path.unlink()
 
-print(f"  Saved → {out_path}")
+print("  Downloading WorldCover GeoTIFF (this may take a few minutes) ...")
+try:
+    geemap.ee_export_image(
+        wc,
+        filename=str(out_path),
+        scale=args.scale,
+        region=aoi,
+        file_per_band=False,
+    )
+except Exception as e:
+    print(f"\n  ERROR during download: {e}")
+    sys.exit(1)
+
+if not out_path.exists() or out_path.stat().st_size < 1024:
+    print(f"\n  ERROR: output file missing or empty after download.")
+    print(f"  Check GEE errors above.")
+    sys.exit(1)
+
+size_mb = out_path.stat().st_size / 1e6
+print(f"  Saved → {out_path}  ({size_mb:.1f} MB)")
 print()
-print("  Next step: add to configs/kd_sdp.yaml:")
+print("  Next step: update configs/kd_sdp.yaml:")
 print(f"    sdp:")
 print(f"      worldcover_path: \"{out_path.resolve()}\"")
