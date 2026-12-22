@@ -371,12 +371,15 @@ TilePlan = []  # list of dicts
 import re as _re
 _MGRS_RE = _re.compile(r'T\d{2}[A-Z]{3}')   # e.g. T43PGS, T44PKB
 
-granule_refs: dict = {}   # MGRS_tile_code -> path of a reference band tif
+granule_refs: dict = {}      # MGRS_tile_code -> path of a reference band tif
+mgrs_to_district: dict = {}  # MGRS_tile_code -> district name
 
 for date_str, prods in s2_idx.items():
     for granule_key, bands in prods.items():
         _m = _MGRS_RE.search(granule_key)
         mgrs_key = _m.group() if _m else granule_key   # e.g. "T43PGS"
+        if mgrs_key not in mgrs_to_district:
+            mgrs_to_district[mgrs_key] = granule_to_district.get(granule_key, "unknown")
         if mgrs_key in granule_refs:
             continue
         ref_band = "B2" if "B2" in bands else next((b for b in bands if b != "SCL"), None)
@@ -501,7 +504,7 @@ print(f"  Total training px   : {MAX_SHARDS * PIXELS_PER_SHARD:,}  (target)")
 # Sub-tile count per district
 _dist_tile_count: dict = {}
 for _tp in TilePlan:
-    _dn = granule_to_district.get(_tp["granule_key"], "unknown")
+    _dn = mgrs_to_district.get(_tp["granule_key"], "unknown")
     _dist_tile_count[_dn] = _dist_tile_count.get(_dn, 0) + 1
 print(f"\n  Sub-tiles per district  (target shards in brackets):")
 for _dn, _cnt in sorted(_dist_tile_count.items()):
@@ -690,7 +693,7 @@ def _process_one_tile(tile_num: int, tile: dict) -> str:
     year     = crop_years[0]
     slots_yr = plan_slots(year, start_month, n_months, passes=3) if year != _ref_year else slots
 
-    _dist_name   = granule_to_district.get(tile["granule_key"], "unknown")
+    _dist_name   = mgrs_to_district.get(tile["granule_key"], "unknown")
     tile_out_dir = out_dir / _dist_name / "sdp_shards"
     tile_out_dir.mkdir(parents=True, exist_ok=True)
     out_path = tile_out_dir / f"{tile_id}.npz"
@@ -816,7 +819,7 @@ def _process_one_tile(tile_num: int, tile: dict) -> str:
         _used_wc = False
 
         # Pick WorldCover file for this tile's district (multi-district aware)
-        _tile_district = granule_to_district.get(tile["granule_key"], list(district_to_worldcover)[0])
+        _tile_district = mgrs_to_district.get(tile["granule_key"], list(district_to_worldcover)[0])
         _tile_wc_path  = district_to_worldcover.get(_tile_district)
         if _tile_wc_path is not None:
             # Read WorldCover class (nearest-neighbour) for this sub-tile extent.
@@ -914,7 +917,7 @@ def _process_one_tile(tile_num: int, tile: dict) -> str:
         latlon=latlon,
         months=months,
         crop_year=np.array(year),
-        district=np.array(granule_to_district.get(tile["granule_key"], district)),
+        district=np.array(mgrs_to_district.get(tile["granule_key"], district)),
         dates=np.array([s["date"] for s in slots_yr]),
         tile_id=np.array(tile_id),
     )
