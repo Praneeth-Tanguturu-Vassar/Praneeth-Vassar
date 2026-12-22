@@ -65,8 +65,8 @@ with open(cfg_path) as f:
 sdp_cfg  = C["sdp"]
 gee_cfg  = C["gee"]
 
-sdp_dir  = Path(sdp_cfg.get("out_dir", "data/sdp_shards"))
-gee_dir  = Path(gee_cfg.get("out_dir", "data/gee_shards"))
+sdp_dir  = Path(sdp_cfg.get("out_dir", "data/npz_shards"))
+gee_dir  = Path(gee_cfg.get("out_dir", "data/npz_shards"))
 n_workers = args.gee_workers or gee_cfg.get("workers", 4)
 default_year = gee_cfg.get("crop_years", [2025])[0]
 
@@ -133,7 +133,14 @@ def _extract_one(sdp_path: Path) -> str:
     Returns a status string: 'skipped', 'done', 'empty', or 'error:...'
     """
     rel_path = sdp_path.relative_to(sdp_dir)
-    out_path = gee_dir / rel_path
+    # New district structure: npz_shards/{district}/sdp_shards/{tile}.npz
+    #                     →   npz_shards/{district}/gee_shards/{tile}.npz
+    _parts = rel_path.parts
+    if len(_parts) >= 2 and _parts[-2] == "sdp_shards":
+        _gee_base = sdp_dir / _parts[0] / "gee_shards"
+    else:
+        _gee_base = gee_dir
+    out_path = _gee_base / rel_path.name
 
     # Integrity-checked skip
     if out_path.exists():
@@ -171,14 +178,17 @@ def _extract_one(sdp_path: Path) -> str:
         float(lats.max()) + _BBOX_PAD,
     )
 
-    tile_stem = rel_path.stem   # e.g. "tile_001" (matches SDP shard filename)
+    tile_stem = rel_path.stem   # e.g. "T43PGS__r0012_c0023"
+
+    from dataclasses import replace as _dc_replace
+    _call_cfg = _dc_replace(extract_cfg, out_dir=str(_gee_base))
 
     try:
         result = extract_tile(
             tile_id  = tile_stem,
             bbox     = bbox,
             year     = year,
-            cfg      = extract_cfg,
+            cfg      = _call_cfg,
             points   = points,
             district = district,
         )
@@ -195,11 +205,20 @@ _stop_event  = threading.Event()
 _seen_shards = set()
 _seen_lock   = threading.Lock()
 
+def _scan_sdp_shards() -> set:
+    """Return the set of SDP shard paths under npz_shards/*/sdp_shards/*.npz."""
+    found = set(sdp_dir.glob("*/sdp_shards/**/*.npz"))
+    if not found:
+        # Legacy flat fallback
+        found = set(sdp_dir.rglob("*.npz"))
+    return found
+
+
 def _watcher():
     """Poll sdp_dir every poll_sec seconds; enqueue newly appeared .npz files."""
     while not _stop_event.is_set():
         with _seen_lock:
-            current = set(sdp_dir.rglob("*.npz"))
+            current = _scan_sdp_shards()
             new = sorted(current - _seen_shards)
             for p in new:
                 _work_queue.put(p)
@@ -211,7 +230,7 @@ def _watcher():
 
     # Final scan after SDP subprocess finishes
     with _seen_lock:
-        current = set(sdp_dir.rglob("*.npz"))
+        current = _scan_sdp_shards()
         new = sorted(current - _seen_shards)
         for p in new:
             _work_queue.put(p)
@@ -340,7 +359,7 @@ def _gee_shard_needs_retry(gee_path: Path) -> str:
 
 
 print("\n[Pipeline] Scanning GEE shards for ERA5/SRTM failures ...")
-all_gee = sorted(gee_dir.rglob("*.npz"))
+all_gee = sorted(gee_dir.glob("*/gee_shards/**/*.npz")) or sorted(gee_dir.rglob("*.npz"))
 needs_retry = [(p, _gee_shard_needs_retry(p)) for p in all_gee]
 needs_retry = [(p, reason) for p, reason in needs_retry if reason]
 
@@ -349,8 +368,13 @@ print(f"[Pipeline] {len(needs_retry)}/{len(all_gee)} GEE shard(s) need retry "
 
 retry_done = retry_fail = 0
 for gee_path, reason in needs_retry:
-    rel      = gee_path.relative_to(gee_dir)
-    sdp_path = sdp_dir / rel
+    rel   = gee_path.relative_to(gee_dir)
+    # gee path: {district}/gee_shards/{tile}.npz → sdp: {district}/sdp_shards/{tile}.npz
+    _rparts = rel.parts
+    if len(_rparts) >= 2 and _rparts[-2] == "gee_shards":
+        sdp_path = sdp_dir / _rparts[0] / "sdp_shards" / rel.name
+    else:
+        sdp_path = sdp_dir / rel
     if not sdp_path.exists():
         print(f"  [Retry] ✗ {gee_path.name}  no SDP shard — skipped")
         retry_fail += 1
@@ -392,8 +416,8 @@ print("=" * 70)
 print(f"  Total time     : {elapsed_total/60:.1f} min")
 print(f"  SDP shard dir  : {sdp_dir}")
 print(f"  GEE shard dir  : {gee_dir}")
-sdp_count = len(list(sdp_dir.rglob("*.npz")))
-gee_count = len(list(gee_dir.rglob("*.npz")))
+sdp_count = len(list(sdp_dir.glob("*/sdp_shards/**/*.npz")) or list(sdp_dir.rglob("*.npz")))
+gee_count = len(list(gee_dir.glob("*/gee_shards/**/*.npz")) or list(gee_dir.rglob("*.npz")))
 print(f"  SDP shards     : {sdp_count}")
 print(f"  GEE shards     : {gee_count}")
 print(f"  GEE done       : {_counters['done']}")
