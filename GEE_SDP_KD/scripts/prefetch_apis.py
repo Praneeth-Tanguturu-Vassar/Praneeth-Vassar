@@ -52,6 +52,49 @@ from data_prep.apis.srtm import Terrain
 # Helpers
 # ---------------------------------------------------------------------------
 
+def _scan_shard_bbox(shard_dir: str, max_shards: int = 500):
+    """
+    Read the 'latlon' array from existing NPZ training shards and return the
+    tight bounding box of actual training pixels as
+    (lon_min, lat_min, lon_max, lat_max) in EPSG:4326.
+
+    Why this matters:
+        ERA5 is fetched on a 0.1° grid.  The district S2 bbox can span
+        400–500 ERA5 nodes (covering the full administrative area), but
+        training shards typically cover only 50–100 of those nodes.
+        Fetching only the nodes that training pixels actually land on
+        reduces API calls by ~80% and avoids hitting rate limits.
+
+    Each NPZ shard has a 'latlon' array of shape (N, 2) with
+    column 0 = latitude, column 1 = longitude (EPSG:4326).
+
+    Returns None if no NPZ files found or 'latlon' key is missing.
+    """
+    root = _Path(shard_dir)
+    if not root.exists():
+        return None
+
+    lat_min = lon_min =  1e9
+    lat_max = lon_max = -1e9
+    n = 0
+
+    for npz in list(root.rglob("*.npz"))[:max_shards]:
+        try:
+            with np.load(npz, mmap_mode="r") as f:
+                if "latlon" not in f:
+                    continue
+                ll = f["latlon"]          # (N, 2) — col 0 lat, col 1 lon
+                lat_min = min(lat_min, float(ll[:, 0].min()))
+                lat_max = max(lat_max, float(ll[:, 0].max()))
+                lon_min = min(lon_min, float(ll[:, 1].min()))
+                lon_max = max(lon_max, float(ll[:, 1].max()))
+                n += 1
+        except Exception:
+            continue
+
+    return (lon_min, lat_min, lon_max, lat_max) if n > 0 else None
+
+
 def _scan_bbox(s2_root: str, max_files: int = 100):
     """
     Walk s2_root recursively, open up to max_files B02.tif headers, and return
@@ -243,6 +286,19 @@ def main():
     print(f"[prefetch_apis] Districts   : {[d[0] for d in districts]}")
     print(f"[prefetch_apis] ERA5 workers: {args.workers}")
 
+    # --- Shard directories (for tight bbox from actual training pixels) ---
+    # ERA5 and SRTM are fetched on a coarse 0.1° grid.  The district S2 bbox
+    # can span 400–500 ERA5 nodes (covering the full administrative boundary),
+    # but training shards typically only touch 50–100 of those nodes.
+    # Fetching only the needed nodes reduces API calls by ~80%.
+    # Priority: GEE shards (most reliable) → SDP shards → S2 tile scan fallback.
+    _gee_shards_dir = c.get("gee", {}).get("out_dir", "")
+    _sdp_shards_dir = (c.get("paths", {}).get("sdp_data_dir", "")
+                       or c.get("sdp", {}).get("out_dir", ""))
+
+    print(f"[prefetch_apis] GEE shards dir : {_gee_shards_dir or '(not set)'}")
+    print(f"[prefetch_apis] SDP shards dir : {_sdp_shards_dir or '(not set)'}")
+
     # --- Process each district ---
     total_era5_ok = total_era5_fail = 0
     total_srtm_ok = 0
@@ -252,14 +308,45 @@ def main():
         print(f"[prefetch_apis] District: {name}")
         print(f"{'='*60}")
 
-        # 1. Determine district bbox from S2 tile headers
-        print(f"  Scanning S2 bbox (up to 100 tiles) ...")
-        bbox = _scan_bbox(s2_root, max_files=100)
+        # 1. Determine bbox — prefer tight shard bbox; fall back to S2 tile scan
+        bbox = None
+
+        # Try GEE shards first (latlon from actual extracted pixels)
+        if _gee_shards_dir:
+            print(f"  Scanning GEE shard bbox ...")
+            bbox = _scan_shard_bbox(_gee_shards_dir, max_shards=500)
+            if bbox is not None:
+                print(f"  Bbox source  : GEE shards ({_gee_shards_dir})")
+
+        # Try SDP shards if GEE shards not found
+        if bbox is None and _sdp_shards_dir:
+            print(f"  Scanning SDP shard bbox ...")
+            bbox = _scan_shard_bbox(_sdp_shards_dir, max_shards=500)
+            if bbox is not None:
+                print(f"  Bbox source  : SDP shards ({_sdp_shards_dir})")
+
+        # Fall back to full district bbox from S2 tile headers
         if bbox is None:
-            print(f"  [WARN] No B02.tif found in {s2_root} — skipping district")
+            print(f"  No shards found — falling back to full S2 tile scan (up to 100 tiles) ...")
+            bbox = _scan_bbox(s2_root, max_files=100)
+            if bbox is not None:
+                print(f"  Bbox source  : S2 tile headers (full district)")
+
+        if bbox is None:
+            print(f"  [WARN] Could not determine bbox for {name} — skipping district")
             continue
+
+        # ERA5 node count gives an idea of how many HTTP calls this will generate
+        import math as _math
+        from data_prep.apis.era5 import ERA5_NODE_DEG as _ERA5_DEG
+        _n_lat = _math.ceil((bbox[3] - bbox[1]) / _ERA5_DEG) + 2
+        _n_lon = _math.ceil((bbox[2] - bbox[0]) / _ERA5_DEG) + 2
+        _n_nodes = _n_lat * _n_lon
         print(f"  Bbox (lon_min lat_min lon_max lat_max): "
               f"{bbox[0]:.3f}  {bbox[1]:.3f}  {bbox[2]:.3f}  {bbox[3]:.3f}")
+        print(f"  ERA5 nodes   : ~{_n_nodes}  "
+              f"({_n_lat} lat × {_n_lon} lon)  "
+              f"→ ~{_math.ceil(_n_nodes/50) * len(months)} HTTP calls")
 
         # 2. ERA5 — distribute months across N workers, one Era5Land each
         print(f"  ERA5: prefetching {len(months)} months with {args.workers} worker(s) ...")

@@ -63,8 +63,16 @@ from vge.ssl_heads    import (Projector, CurveHead,
 from teacher_model    import TeacherModel
 from student_model    import StudentModel
 from kd_loss          import KDLoss, embedding_stats
-from data.paired_store import PairedPixelDataset, paired_collate_fn
+from data.paired_store import PairedPixelDataset, paired_collate_fn, scan_matched_stems
 from data.two_view     import make_two_view_batch
+
+try:
+    from data.zarr_store import ZarrPairedDataset, ensure_zarr_store, _ZARR_OK
+    print(f"  [OK] zarr_store (ZarrPairedDataset)  zarr={'available' if _ZARR_OK else 'NOT installed — pip install zarr numcodecs'}")
+except ImportError:
+    _ZARR_OK            = False
+    ZarrPairedDataset   = None
+    ensure_zarr_store   = None
 
 print("  [OK] local modules (vge, ssl_heads, teacher_model, student_model, kd_loss, data)")
 print("SECTION 1: ✓ All imports successful\n")
@@ -187,6 +195,189 @@ def evaluate_encoder(model, dataloader, device, max_pixels=5000, use_gee=False):
         out["eta2"] = None
 
     return out
+
+
+@torch.no_grad()
+def evaluate_frozen_probe(
+    student, train_loader, val_loader, device,
+    n_train=6000, n_val=3000,
+    teacher_base_eff_rank=None,
+    min_eff_rank_ratio=0.70,
+    seed=0,
+):
+    """
+    Rajesh-style linear-probe evaluation (see train_ssl.py evaluate_frozen).
+
+    Collects up to n_train / n_val SDP embeddings from the train / val loaders,
+    then computes three groups of metrics:
+
+      1. LogisticRegression probe (DW majority class as label):
+           train_bacc, val_bacc, overfit_gap = train_bacc − val_bacc
+      2. Effective rank + η² on both splits
+      3. Ridge NDVI regression:   val_r2_ndvi   (band 16, mean over valid timesteps)
+
+    Model-selection score (Rajesh's formula, ndvi replaces crop labels we don't have):
+        score = val_bacc + val_r2_ndvi − health_pen
+    Health check:   val_eff_rank < 0.70 × teacher_base_eff_rank  → penalty = 1.0
+
+    Sets student to eval() and restores student.backbone.train() on return.
+    """
+    try:
+        from sklearn.linear_model import LogisticRegression, Ridge
+        from sklearn.metrics import balanced_accuracy_score
+    except ImportError:
+        return {"val_bacc": float("nan"), "train_bacc": float("nan"),
+                "overfit_gap": float("nan"), "val_eff_rank": 0.0,
+                "train_eff_rank": 0.0, "val_eta2": float("nan"),
+                "train_eta2": float("nan"), "val_r2_ndvi": float("nan"),
+                "health_ok": True, "health_pen": 0.0, "score": 0.0}
+
+    NDVI_IDX = 16   # band 16 is NDVI (matches agri_embed/constants.py)
+
+    def _collect(loader, max_px):
+        """Collect embeddings, DW majority label, and mean NDVI per pixel."""
+        embs, dw_lbls, ndvi_vals = [], [], []
+        n_so_far = 0
+        for batch in loader:
+            if n_so_far >= max_px:
+                break
+            x         = batch["x"].to(device)          # (B, T, 17)
+            dw        = batch["dw"].to(device)
+            latlon    = batch["latlon"].to(device)
+            months    = batch["months"].to(device)
+            band_mask = batch["band_mask"].to(device)
+            emb = student(x, dw, latlon, months, band_mask)   # (B, 128)
+            embs.append(emb.cpu().numpy())
+
+            # DW majority class — prefer gee_dw (richer labels than SDP dw=9)
+            _dw_np = batch.get("gee_dw", batch["dw"]).cpu().numpy()   # (B, T)
+            for row in _dw_np:
+                valid = row[row < 9]
+                dw_lbls.append(int(np.bincount(valid).argmax()) if len(valid) else -1)
+
+            # Mean NDVI over valid (unmasked) timesteps — band index 16
+            x_np  = batch["x"].cpu().numpy()           # (B, T, 17)
+            bm_np = batch["band_mask"].cpu().numpy()   # (B, T, 17)  True = valid
+            for b in range(x_np.shape[0]):
+                ndvi_col = x_np[b, :, NDVI_IDX]
+                mask_col = bm_np[b, :, NDVI_IDX]
+                valid_v  = ndvi_col[mask_col]
+                ndvi_vals.append(float(np.mean(valid_v)) if len(valid_v) else float("nan"))
+
+            n_so_far += emb.shape[0]
+
+        E   = np.concatenate(embs, axis=0)[:max_px]
+        dwa = np.array(dw_lbls[:max_px])
+        nda = np.array(ndvi_vals[:max_px])
+        return E, dwa, nda
+
+    student.eval()
+    E_tr, dw_tr, ndvi_tr = _collect(train_loader, n_train)
+    E_va, dw_va, ndvi_va = _collect(val_loader,   n_val)
+    student.backbone.train()   # restore after collect
+
+    out = {}
+
+    # 1. Effective rank
+    def _eff_rank(E):
+        _, sv, _ = np.linalg.svd(E - E.mean(axis=0, keepdims=True), full_matrices=False)
+        sv_pos = sv[sv > 0]; p = sv_pos / sv_pos.sum()
+        return float(np.exp(-np.sum(p * np.log(p + 1e-10))))
+
+    out["train_eff_rank"] = round(_eff_rank(E_tr), 2)
+    out["val_eff_rank"]   = round(_eff_rank(E_va), 2)
+
+    # 2. η² (between-class SS / total SS in embedding space)
+    def _eta2(E, lbls):
+        ok = lbls >= 0; E_, y_ = E[ok], lbls[ok]
+        uniq = np.unique(y_)
+        if len(uniq) < 2: return float("nan")
+        grand = E_.mean(axis=0)
+        ss_b = sum(float((y_ == c).sum()) *
+                   float(np.sum((E_[y_ == c].mean(axis=0) - grand) ** 2)) for c in uniq)
+        ss_t = float(np.sum((E_ - grand) ** 2))
+        return float(ss_b / (ss_t + 1e-10))
+
+    out["train_eta2"] = round(_eta2(E_tr, dw_tr), 4)
+    out["val_eta2"]   = round(_eta2(E_va, dw_va), 4)
+
+    # 3. LogisticRegression probe
+    ok_tr = dw_tr >= 0; ok_va = dw_va >= 0
+    out["train_bacc"] = float("nan")
+    out["val_bacc"]   = float("nan")
+    out["overfit_gap"] = float("nan")
+    if ok_tr.sum() >= 50 and ok_va.sum() >= 20 and len(np.unique(dw_tr[ok_tr])) >= 2:
+        try:
+            clf = LogisticRegression(max_iter=500, class_weight="balanced",
+                                     random_state=seed, n_jobs=1)
+            clf.fit(E_tr[ok_tr], dw_tr[ok_tr])
+            out["train_bacc"]  = round(float(balanced_accuracy_score(
+                                    dw_tr[ok_tr], clf.predict(E_tr[ok_tr]))), 4)
+            out["val_bacc"]    = round(float(balanced_accuracy_score(
+                                    dw_va[ok_va], clf.predict(E_va[ok_va]))), 4)
+            out["overfit_gap"] = round(out["train_bacc"] - out["val_bacc"], 4)
+        except Exception:
+            pass
+
+    # 4. Ridge NDVI regression (val_r2_ndvi replaces Rajesh's r2_crop)
+    out["val_r2_ndvi"] = float("nan")
+    fin_tr = ok_tr & np.isfinite(ndvi_tr)
+    fin_va = ok_va & np.isfinite(ndvi_va)
+    if fin_tr.sum() >= 20 and fin_va.sum() >= 10:
+        try:
+            ridge = Ridge(alpha=1.0, random_state=seed)
+            ridge.fit(E_tr[fin_tr], ndvi_tr[fin_tr])
+            out["val_r2_ndvi"] = round(float(ridge.score(E_va[fin_va], ndvi_va[fin_va])), 4)
+        except Exception:
+            pass
+
+    # 5. Health check and model-selection score
+    _t_rank = teacher_base_eff_rank if (teacher_base_eff_rank and teacher_base_eff_rank > 0) else 1.0
+    out["health_ok"]  = out["val_eff_rank"] >= min_eff_rank_ratio * _t_rank
+    out["health_pen"] = 0.0 if out["health_ok"] else 1.0
+
+    _vb  = out["val_bacc"]   if np.isfinite(out["val_bacc"])    else 0.0
+    _vr2 = out["val_r2_ndvi"] if np.isfinite(out["val_r2_ndvi"]) else 0.0
+    out["score"] = round(_vb + _vr2 - out["health_pen"], 4)
+
+    return out
+
+
+@torch.no_grad()
+def compute_val_cos_sim(student, teacher, val_loader, device, max_batches=30):
+    """
+    Compute mean cosine similarity between student(SDP) and teacher(GEE)
+    embeddings on validation data — the primary early-stopping signal.
+
+    Fast path (no gradient, no linear probe): runs in ~2–5 seconds.
+    Called every epoch so the early-stopping counter always has fresh data.
+
+    Returns:
+        float — mean cosine similarity in [−1, 1], target → 1.0
+    """
+    student.eval()
+    teacher.eval()
+    sims = []
+    for i, batch in enumerate(val_loader):
+        if i >= max_batches:
+            break
+        t_emb = teacher(
+            batch["gee_x"].to(device),
+            batch["gee_dw"].to(device),
+            batch["latlon"].to(device),
+            batch["gee_months"].to(device),
+            batch["gee_band_mask"].to(device),
+        )
+        s_emb = student(
+            batch["x"].to(device),
+            batch["dw"].to(device),
+            batch["latlon"].to(device),
+            batch["months"].to(device),
+            batch["band_mask"].to(device),
+        )
+        sims.append(F.cosine_similarity(s_emb, t_emb, dim=-1).mean().item())
+    student.backbone.train()
+    return float(np.mean(sims)) if sims else 0.0
 
 
 # =============================================================================
@@ -538,38 +729,107 @@ print("SECTION 8b: ✓ SSL heads ready\n")
 
 
 # =============================================================================
-# SECTION 9: DATA LOADING — PAIRED SDP + GEE NPZ SHARDS
+# SECTION 9: DATA LOADING — AUTO-COMPILE ZARR STORE + BUILD DATALOADERS
 # =============================================================================
 print("="*70)
 print("SECTION 9: LOADING PAIRED SDP + GEE TRAINING DATA")
 print("="*70)
 
-dataset = PairedPixelDataset(
-    sdp_dir=P["sdp_data_dir"],
-    gee_dir=GEE_DATA_DIR,
-    max_shards=max_shards_to_use,
-    verbose=True,
-)
+# ---------------------------------------------------------------------------
+# 70/30 shard-level split (spatially independent).
+# Entire 64×64 shards go to either train or val — never split across the
+# boundary — so spatially adjacent pixels don't leak between splits.
+# ---------------------------------------------------------------------------
+all_stems = scan_matched_stems(P["sdp_data_dir"], GEE_DATA_DIR,
+                                max_shards=max_shards_to_use)
+if len(all_stems) == 0:
+    raise FileNotFoundError(
+        f"[ERROR] No matched SDP/GEE shard pairs found.\n"
+        f"  SDP: {P['sdp_data_dir']}\n  GEE: {GEE_DATA_DIR}"
+    )
 
-_nw = TR.get("num_workers", 0)
-_bs = TR["batch_size"]
-_pm = (DEVICE.type == "cuda")
-
-train_loader = DataLoader(
-    dataset,
-    batch_size=_bs,
-    shuffle=True,
-    num_workers=_nw,
-    collate_fn=paired_collate_fn,
-    pin_memory=_pm,
-    drop_last=True,     # keep batch size constant for Barlow Twins
-)
+_split_rng = random.Random(SEED)
+_split_rng.shuffle(all_stems)
+n_train_shards = max(1, int(len(all_stems) * 0.70))
+train_stems    = set(all_stems[:n_train_shards])
+val_stems      = set(all_stems[n_train_shards:])
 
 print(f"  Max shards (config/CLI) : {max_shards_to_use}")
-print(f"  Total paired pixels     : {len(dataset):,}")
-print(f"  Batches / epoch         : {len(train_loader)}")
+print(f"  Matched shard pairs     : {len(all_stems)}")
+print(f"  Train shards (70%)      : {len(train_stems)}")
+print(f"  Val   shards (30%)      : {len(val_stems)}")
+
+# ---------------------------------------------------------------------------
+# Zarr path from config (paths.zarr_path).  If set and zarr is installed,
+# auto-compile any new shards and use ZarrPairedDataset.
+# Falls back to PairedPixelDataset (NPZ) when zarr is not configured or not
+# installed — no user action needed in either case.
+# ---------------------------------------------------------------------------
+_zarr_path_str = P.get("zarr_path", "").strip()
+_use_zarr      = bool(_zarr_path_str) and _ZARR_OK
+
+if _use_zarr:
+    print(f"\n  Zarr store : {_zarr_path_str}")
+    print(f"  Auto-compiling new shards (skips already-compiled ones) ...")
+    _store_ok = ensure_zarr_store(
+        _zarr_path_str, P["sdp_data_dir"], GEE_DATA_DIR,
+        all_stems, verbose=True,
+    )
+    if not _store_ok:
+        print("  [WARN] Zarr compilation failed — falling back to NPZ (PairedPixelDataset)")
+        _use_zarr = False
+
+if _use_zarr:
+    _nw = TR.get("num_workers", 4)
+    print(f"\n  Building TRAIN ZarrPairedDataset ({len(train_stems)} shards) ...")
+    train_dataset = ZarrPairedDataset(_zarr_path_str, stems=list(train_stems), verbose=True)
+    print(f"  Building VAL   ZarrPairedDataset ({len(val_stems)} shards) ...")
+    val_dataset   = ZarrPairedDataset(_zarr_path_str, stems=list(val_stems),   verbose=False)
+    print(f"  DataLoader num_workers : {_nw}  (Zarr DirectoryStore is concurrent-read safe)")
+else:
+    _nw = TR.get("num_workers", 0)
+    if not _zarr_path_str:
+        print(f"\n  paths.zarr_path not set — using PairedPixelDataset (NPZ).")
+        print(f"  TIP: add paths.zarr_path to {args.config} for faster startup + "
+              f"multi-worker loading.")
+    elif not _ZARR_OK:
+        print(f"\n  zarr not installed — using PairedPixelDataset (NPZ).")
+        print(f"  TIP: pip install zarr numcodecs")
+    print(f"\n  Loading TRAIN PairedPixelDataset ({len(train_stems)} shards) ...")
+    train_dataset = PairedPixelDataset(
+        sdp_dir=P["sdp_data_dir"], gee_dir=GEE_DATA_DIR,
+        include_stems=train_stems, verbose=True,
+    )
+    print(f"  Loading VAL   PairedPixelDataset ({len(val_stems)} shards) ...")
+    val_dataset = PairedPixelDataset(
+        sdp_dir=P["sdp_data_dir"], gee_dir=GEE_DATA_DIR,
+        include_stems=val_stems, verbose=True,
+    )
+
+_bs = TR["batch_size"]
+_pm = (DEVICE.type == "cuda") and (_nw > 0)
+
+train_loader = DataLoader(
+    train_dataset, batch_size=_bs, shuffle=True,
+    num_workers=_nw, collate_fn=paired_collate_fn,
+    pin_memory=_pm, drop_last=True,
+    persistent_workers=(_nw > 0),
+)
+val_loader = DataLoader(
+    val_dataset, batch_size=_bs, shuffle=False,
+    num_workers=_nw, collate_fn=paired_collate_fn,
+    pin_memory=_pm, drop_last=False,
+    persistent_workers=(_nw > 0),
+)
+
+_backend = "Zarr (LZ4-Blosc)" if _use_zarr else "NPZ (zlib)"
+print(f"\n  Backend                 : {_backend}")
+print(f"  Train pixels            : {len(train_dataset):,}")
+print(f"  Val   pixels            : {len(val_dataset):,}")
+print(f"  Train batches / epoch   : {len(train_loader)}")
+print(f"  Val   batches           : {len(val_loader)}")
 print(f"  Batch size              : {_bs}   Num workers: {_nw}")
-print("SECTION 9: ✓ DataLoader ready\n")
+print("SECTION 9: ✓ DataLoaders ready (70% train / 30% val at shard level)\n")
 
 
 # =============================================================================
@@ -686,8 +946,10 @@ print(f"  Max pixels per eval  : {eval_max_pixels}  (logging.eval_max_pixels)")
 
 if eval_every > 0:
     t_eval = time.time()
-    base_eval = evaluate_encoder(teacher, train_loader, DEVICE, max_pixels=eval_max_pixels, use_gee=True)
-    print(f"\n  ── Teacher Baseline ──────────────────────────────────")
+    # Use val_loader for baseline — this is the data the model never trains on,
+    # so it gives the true "starting point" eff_rank/bacc for comparison.
+    base_eval = evaluate_encoder(teacher, val_loader, DEVICE, max_pixels=eval_max_pixels, use_gee=True)
+    print(f"\n  ── Teacher Baseline (on VAL data) ────────────────────")
     print(f"     n_pixels  : {base_eval['n_pixels']:,}")
     print(f"     eff_rank  : {base_eval['eff_rank']}  "
           f"(out of 128 — higher = more dimensions used)")
@@ -735,13 +997,33 @@ elif _no_noise_requested:
     _noise_applied = True   # treat as already done → trigger never fires this run
 _last_eval_eff_rank = None
 
-# Early stopping state — restore from checkpoint when resuming
-# --resume-best resets the counter (fresh start from best weights)
+# ---------------------------------------------------------------------------
+# Validation tracking — the ONLY metrics used for model selection and
+# early stopping. Training loss is logged but NOT used for either.
+#
+#   val_cos_sim  — computed every epoch (fast: ~2-5s on val_loader)
+#                  primary early-stopping signal
+#   val_bacc     — computed every eval_every epochs (slower: runs 5-NN probe)
+#                  primary model-selection signal (save best.pt)
+#
+# Why not use training loss?
+#   The model could drive training loss to zero by memorising training pixels.
+#   val_cos_sim on held-out shards catches that: if training loss keeps
+#   dropping but val_cos_sim stops improving, the model is overfitting.
+# ---------------------------------------------------------------------------
+best_val_cos_sim = -1.0           # tracks best val cosine similarity seen
+best_val_bacc    = -1.0           # tracks best val bacc seen (probe on val)
 no_improve_count = 0 if args.resume_best else (
     _resume_ck.get("no_improve_count", 0) if _resume_ck else 0
 )
+# Restore val tracking from checkpoint if resuming
+if _resume_ck:
+    best_val_cos_sim = _resume_ck.get("best_val_cos_sim", -1.0)
+    best_val_bacc    = _resume_ck.get("best_val_bacc",    -1.0)
+
 _es_patience = args.patience if args.patience is not None else TR.get("early_stop_patience", 15)
-print(f"  Early stopping patience : {_es_patience} epochs")
+print(f"  Early stopping patience : {_es_patience} epochs (on val_cos_sim)")
+print(f"  Model selection         : save best.pt when val_bacc improves")
 
 log_file = open(run_dir / "train_log.jsonl", "a")
 
@@ -750,7 +1032,8 @@ for epoch in range(start_epoch, TR["epochs"]):
     # ----- Epoch header -----
     print(f"\n{'─'*70}")
     print(f"EPOCH {epoch:04d} / {TR['epochs']-1:04d}  |  "
-          f"best_loss={best_loss:.6f}  lr={optimizer.param_groups[0]['lr']:.2e}")
+          f"best_score={best_val_bacc:.4f}  best_val_cos={best_val_cos_sim:.4f}  "
+          f"lr={optimizer.param_groups[0]['lr']:.2e}")
     print(f"{'─'*70}")
 
     student.backbone.train()
@@ -904,11 +1187,33 @@ for epoch in range(start_epoch, TR["epochs"]):
     epoch_loss    = float(np.mean(epoch_losses))
     epoch_cos_avg = float(np.mean(epoch_cos_sim))
     elapsed       = time.time() - t0
-    is_best       = epoch_loss < best_loss
+
+    # ------------------------------------------------------------------
+    # Validation cosine similarity — computed every epoch on the held-out
+    # val shards. This is the early-stopping signal.
+    # Fast path: no gradient, no probe, just feed val batches through
+    # student and teacher and compute mean cosine similarity.
+    # ------------------------------------------------------------------
+    val_cos = compute_val_cos_sim(student, teacher, val_loader, DEVICE)
+    # Restore train mode after eval
+    student.backbone.train(); projector.train(); curve_head.train()
+
+    val_cos_improved = val_cos > best_val_cos_sim
+    if val_cos_improved:
+        best_val_cos_sim = val_cos
+        no_improve_count = 0
+    else:
+        no_improve_count += 1
+
+    # is_best is set to True only when val_bacc improves (checked every
+    # eval_every epochs below). On non-eval epochs it stays False.
+    is_best = False
 
     print(f"\n  ── Epoch {epoch:04d} Summary ──")
-    print(f"     Mean loss      : {epoch_loss:.6f} {'← BEST' if is_best else ''}")
-    print(f"     Mean cos_sim   : {epoch_cos_avg:.4f}  (target → 1.0)")
+    print(f"     Train loss     : {epoch_loss:.6f}  (reference only)")
+    print(f"     Train cos_sim  : {epoch_cos_avg:.4f}  (on TRAIN pixels)")
+    print(f"     Val  cos_sim   : {val_cos:.4f}  {'← improved' if val_cos_improved else f'(no improve {no_improve_count}/{_es_patience})'}")
+    print(f"     Best val_cos   : {best_val_cos_sim:.4f}")
     print(f"     Mean MAE       : {float(np.mean(epoch_mae_vals)):.5f}")
     print(f"     Mean BT        : {float(np.mean(epoch_bt_vals)):.5f}")
     print(f"     Mean Curve     : {float(np.mean(epoch_cv_vals)):.5f}")
@@ -916,80 +1221,103 @@ for epoch in range(start_epoch, TR["epochs"]):
     print(f"     Elapsed        : {elapsed:.1f}s")
     print(f"     Global step    : {global_step}")
 
-    if is_best:
-        best_loss        = epoch_loss
-        no_improve_count = 0
-    else:
-        no_improve_count += 1
-
-    # ----- Per-epoch encoder quality evaluation -----
-    ep_eval = None
+    # ----- Per-epoch encoder quality evaluation (Rajesh-style frozen probe) -----
+    # Runs every eval_every epochs (slower — fits LogisticRegression + Ridge).
+    # Replaces the old dual evaluate_encoder calls:
+    #   - LogisticRegression linear probe fitted on TRAIN, evaluated on VAL
+    #   - Ridge NDVI regression fitted on TRAIN, scored on VAL
+    #   - score = val_bacc + val_r2_ndvi − health_penalty  (Rajesh's formula)
+    #   - Explicit overfitting gap = train_bacc − val_bacc
+    probe = None
     if eval_every > 0 and (epoch + 1) % eval_every == 0:
-        print(f"\n  ── Encoder Quality Eval (epoch {epoch}) ──────────────")
-        ep_eval = evaluate_encoder(student, train_loader, DEVICE,
-                                   max_pixels=eval_max_pixels)
-        # Restore train mode for all trainable modules
-        student.backbone.train()
-        projector.train()
-        curve_head.train()
+        print(f"\n  ── Frozen Probe Eval (epoch {epoch}) ─────────────────")
+        _t0_probe = time.time()
+        probe = evaluate_frozen_probe(
+            student, train_loader, val_loader, DEVICE,
+            n_train=eval_max_pixels,
+            n_val=max(1000, eval_max_pixels // 2),
+            teacher_base_eff_rank=base_eval.get("eff_rank"),
+        )
+        # Restore train mode (evaluate_frozen_probe already does backbone, but
+        # projector and curve_head also need train() after any eval path)
+        projector.train(); curve_head.train()
+
+        is_best = probe["score"] > best_val_bacc
+        if is_best:
+            best_val_bacc = probe["score"]
 
         def _cmp(v, b):
-            if v is None or b is None:
+            if v is None or b is None or not np.isfinite(float(v if v is not None else float("nan"))):
                 return str(v)
             arr = "▲" if v > b else ("▼" if v < b else "=")
             return f"{v}  {arr}  (baseline: {b})"
-        print(f"     eff_rank  : {_cmp(ep_eval['eff_rank'],  base_eval.get('eff_rank'))}")
-        print(f"     bacc      : {_cmp(ep_eval['bacc'],      base_eval.get('bacc'))}")
-        print(f"     eta2      : {_cmp(ep_eval['eta2'],      base_eval.get('eta2'))}")
-        print(f"     mean_norm : {_cmp(ep_eval['mean_norm'], base_eval.get('mean_norm'))}")
+
+        b = base_eval
+        print(f"  TRAIN eff_rank  : {_cmp(probe['train_eff_rank'],  b.get('eff_rank'))}")
+        print(f"  TRAIN bacc      : {probe['train_bacc']}  (probe on training pixels)")
+        print(f"  TRAIN eta2      : {_cmp(probe['train_eta2'],      b.get('eta2'))}")
+        print(f"  VAL   eff_rank  : {_cmp(probe['val_eff_rank'],    b.get('eff_rank'))}")
+        print(f"  VAL   bacc      : {_cmp(probe['val_bacc'],        b.get('bacc'))}  {'← BEST MODEL' if is_best else ''}")
+        print(f"  VAL   eta2      : {_cmp(probe['val_eta2'],        b.get('eta2'))}")
+        print(f"  VAL   r2_ndvi   : {probe['val_r2_ndvi']}  (Ridge, NDVI band 16)")
+        print(f"  Overfit gap     : {probe['overfit_gap']}  "
+              f"{'⚠ OVERFIT (>0.1)' if (probe['overfit_gap'] or 0) > 0.1 else '✓ OK'}")
+        print(f"  Health          : {'OK' if probe['health_ok'] else '⚠ PENALTY -1.0'}  "
+              f"(val_eff_rank={probe['val_eff_rank']} >= "
+              f"{0.70 * (base_eval.get('eff_rank') or 1):.1f}?)")
+        print(f"  Score           : {probe['score']:.4f}  "
+              f"(val_bacc + val_r2_ndvi − health_pen)")
+        print(f"  Best score      : {best_val_bacc:.4f}")
+        print(f"  Probe time      : {time.time() - _t0_probe:.1f}s")
         print(f"  ──────────────────────────────────────────────────────")
 
         # ------------------------------------------------------------------
-        # Gaussian noise trigger: if eff_rank stagnates after check_epoch,
-        # inject scale-proportional noise to the student encoder weights.
+        # Gaussian noise trigger: stagnating val eff_rank → inject noise.
         # Applied ONCE only.
         # ------------------------------------------------------------------
-        cur_rank = ep_eval.get("eff_rank")
+        cur_rank = probe["val_eff_rank"]
         if (not _noise_applied
                 and epoch >= NOISE["check_epoch"]
-                and cur_rank is not None
                 and _last_eval_eff_rank is not None):
             delta = cur_rank - _last_eval_eff_rank
             if delta < NOISE["eff_rank_min_delta"]:
-                print(f"\n  !! NOISE TRIGGER !! eff_rank delta={delta:.3f} < "
+                print(f"\n  !! NOISE TRIGGER !! val eff_rank delta={delta:.3f} < "
                       f"{NOISE['eff_rank_min_delta']}")
                 print(f"     Applying Gaussian weight perturbation "
                       f"(noise_scale={NOISE['noise_scale']}) ...")
                 student.perturb_weights(noise_scale=NOISE["noise_scale"])
                 _noise_applied = True
                 print(f"     Noise applied. Will not apply again this run.")
-        if cur_rank is not None:
-            _last_eval_eff_rank = cur_rank
+        _last_eval_eff_rank = cur_rank
 
     # ----- Write JSON log -----
     log_record = {
-        "epoch":        epoch,
-        "loss":         epoch_loss,
-        "cos_sim_mean": epoch_cos_avg,
-        "mae_mean":     float(np.mean(epoch_mae_vals)),
-        "bt_mean":      float(np.mean(epoch_bt_vals)),
-        "curve_mean":   float(np.mean(epoch_cv_vals)),
-        "kd_weight":    round(kd_w, 4),
-        "lr":           optimizer.param_groups[0]["lr"],
-        "elapsed_s":    round(elapsed, 1),
-        "global_step":  global_step,
-        "is_best":      is_best,
-        "noise_applied": _noise_applied,
+        "epoch":          epoch,
+        "train_loss":     epoch_loss,
+        "train_cos_sim":  epoch_cos_avg,
+        "val_cos_sim":    round(val_cos, 5),
+        "best_val_cos":   round(best_val_cos_sim, 5),
+        "mae_mean":       float(np.mean(epoch_mae_vals)),
+        "bt_mean":        float(np.mean(epoch_bt_vals)),
+        "curve_mean":     float(np.mean(epoch_cv_vals)),
+        "kd_weight":      round(kd_w, 4),
+        "lr":             optimizer.param_groups[0]["lr"],
+        "elapsed_s":      round(elapsed, 1),
+        "global_step":    global_step,
+        "is_best":        is_best,
+        "noise_applied":  _noise_applied,
+        "no_improve_count": no_improve_count,
     }
-    if ep_eval is not None:
-        log_record["eval"] = ep_eval
+    if probe is not None:
+        log_record["probe"] = probe               # full frozen-probe dict (train+val)
     log_file.write(json.dumps(log_record) + "\n")
     log_file.flush()
 
     # Per-epoch human-readable text log (IST-timestamped file in logs/)
     _now_line = _dt.datetime.now(_IST).strftime('%Y-%m-%d %H:%M:%S IST')
     _line = (f"[{_now_line}] ep={epoch+1:04d}/{TR['epochs']:04d} | "
-             f"loss={epoch_loss:.6f} | cos={epoch_cos_avg:.4f} | "
+             f"train_loss={epoch_loss:.6f} | train_cos={epoch_cos_avg:.4f} | "
+             f"val_cos={val_cos:.4f} | "
              f"mae={float(np.mean(epoch_mae_vals)):.5f} | "
              f"bt={float(np.mean(epoch_bt_vals)):.5f} | "
              f"curve={float(np.mean(epoch_cv_vals)):.5f} | "
@@ -998,10 +1326,12 @@ for epoch in range(start_epoch, TR["epochs"]):
              f"noise={'skip' if _no_noise_requested else ('YES' if _noise_applied else 'no')} | "
              f"es={no_improve_count}/{_es_patience}")
     if is_best:
-        _line += "  ← BEST"
-    if ep_eval is not None:
-        _line += (f" | eff_rank={ep_eval['eff_rank']} "
-                  f"bacc={ep_eval['bacc']} eta2={ep_eval['eta2']}")
+        _line += "  ← VAL BEST"
+    if probe is not None:
+        _line += (f" | val_eff_rank={probe['val_eff_rank']} val_bacc={probe['val_bacc']}"
+                  f" val_r2_ndvi={probe['val_r2_ndvi']} overfit_gap={probe['overfit_gap']}"
+                  f" score={probe['score']}"
+                  f" | tr_eff_rank={probe['train_eff_rank']} tr_bacc={probe['train_bacc']}")
     _text_log.write(_line + "\n")
     _text_log.flush()
 
@@ -1013,8 +1343,10 @@ for epoch in range(start_epoch, TR["epochs"]):
         "curve_head":            curve_head.state_dict(),
         "optimizer":             optimizer.state_dict(),
         "epoch":                 epoch,
-        "loss":                  epoch_loss,
-        "best_loss":             best_loss,
+        "train_loss":            epoch_loss,
+        "val_cos_sim":           val_cos,
+        "best_val_cos_sim":      best_val_cos_sim,
+        "best_val_bacc":         best_val_bacc,
         "global_step":           global_step,
         "kd_weight":             kd_w,
         "noise_applied":         _noise_applied,
@@ -1054,7 +1386,8 @@ for epoch in range(start_epoch, TR["epochs"]):
     if no_improve_count >= _es_patience:
         print(f"\n{'!'*70}")
         print(f"  EARLY STOPPING — no improvement for {no_improve_count} consecutive epochs")
-        print(f"  Patience : {_es_patience}  |  Best loss : {best_loss:.6f}")
+        print(f"  Patience : {_es_patience}  |  Best score : {best_val_bacc:.4f}  "
+              f"Best val_cos : {best_val_cos_sim:.4f}")
         print(f"{'!'*70}")
         break
 
@@ -1065,7 +1398,8 @@ for epoch in range(start_epoch, TR["epochs"]):
 print("\n" + "="*70)
 print("SECTION 14: TRAINING COMPLETE")
 print("="*70)
-print(f"  Best loss      : {best_loss:.6f}")
+print(f"  Best val_bacc  : {best_val_bacc:.4f}  (model selection — save best.pt criterion)")
+print(f"  Best val_cos   : {best_val_cos_sim:.4f}  (early-stopping criterion)")
 print(f"  Total epochs   : {TR['epochs']}")
 print(f"  Total steps    : {global_step}")
 best_ckpts = sorted(ckpt_dir.glob("sdp_best_e*.pt"))
@@ -1080,7 +1414,8 @@ print(f"                     --out-dir   <output_dir>")
 print("="*70)
 
 _text_log.write(
-    f"\n# Training complete — best_loss={best_loss:.6f} "
+    f"\n# Training complete — best_val_bacc={best_val_bacc:.4f} "
+    f"best_val_cos={best_val_cos_sim:.4f} "
     f"total_epochs={TR['epochs']} total_steps={global_step}\n"
 )
 _text_log.close()

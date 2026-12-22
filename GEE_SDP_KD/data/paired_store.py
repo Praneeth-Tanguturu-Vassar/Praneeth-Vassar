@@ -42,13 +42,44 @@ from __future__ import annotations
 
 import glob
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Set
 
 import numpy as np
 import torch
 from torch.utils.data import Dataset
 
 from vge.constants import normalize, DW_MISSING
+
+
+# ===========================================================================
+# Stem scanner — fast metadata scan, no pixel loads
+# ===========================================================================
+
+def scan_matched_stems(sdp_dir: str, gee_dir: str,
+                       max_shards: Optional[int] = None) -> list:
+    """
+    Return a list of shard stems present in both sdp_dir and gee_dir.
+    Does NOT load any pixel data — reads only filenames.
+    Use this to split stems 70/30 before constructing PairedPixelDataset
+    so the split happens at shard granularity (spatially independent).
+
+    Args:
+        sdp_dir     Path to SDP shard folder.
+        gee_dir     Path to GEE shard folder.
+        max_shards  If set, cap the returned list at this count.
+
+    Returns:
+        Sorted list of matched shard stem strings.
+    """
+    sdp_root = Path(sdp_dir)
+    gee_root = Path(gee_dir)
+    gee_stems = {p.stem for p in gee_root.rglob("*.npz")}
+    matched = sorted(
+        p.stem for p in sdp_root.rglob("*.npz") if p.stem in gee_stems
+    )
+    if max_shards is not None:
+        matched = matched[:max_shards]
+    return matched
 
 
 # ===========================================================================
@@ -67,7 +98,8 @@ class PairedPixelDataset(Dataset):
     """
 
     def __init__(self, sdp_dir: str, gee_dir: str,
-                 max_shards: Optional[int] = None, verbose: bool = True):
+                 max_shards: Optional[int] = None, verbose: bool = True,
+                 include_stems: Optional[Set[str]] = None):
         print(f"\n{'='*60}")
         print(f"[PairedPixelDataset] INITIALIZING PAIRED DATA STORE")
         print(f"{'='*60}")
@@ -92,6 +124,9 @@ class PairedPixelDataset(Dataset):
 
         pairs = []
         for sdp_path in sdp_files:
+            # Skip shards not in the requested subset (train or val split)
+            if include_stems is not None and sdp_path.stem not in include_stems:
+                continue
             gee_path = gee_index.get(sdp_path.stem)
             if gee_path is not None:
                 pairs.append((sdp_path, gee_path))

@@ -22,6 +22,13 @@ paths:
   # Where training outputs (checkpoints, logs) are saved.
   run_dir: "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/runs/kd_nandyal_a4000"
 
+  # Zarr training store — compiled once from NPZ shards, then reused every run.
+  # kd_train.py auto-compiles any new shards on startup (~1 min for 300 shards;
+  # subsequent startups take ~2 s to verify the store is up to date).
+  # Leave blank ("") to skip Zarr and fall back to loading NPZ shards directly.
+  # Requires: pip install zarr numcodecs
+  zarr_path: "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/training.zarr"
+
 
 # -----------------------------------------------------------------------------
 # Shared API cache — ERA5 and SRTM from Open-Meteo + AWS Terrarium
