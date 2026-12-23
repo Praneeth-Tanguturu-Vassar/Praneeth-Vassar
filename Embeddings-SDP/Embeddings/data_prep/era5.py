@@ -43,30 +43,48 @@ import numpy as np
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
-ERA5_NODE_DEG = 0.1    # native grid spacing (degrees)
-ERA5_URL      = "https://archive-api.open-meteo.com/v1/archive"
-HTTP_TIMEOUT  = 30     # seconds per request
-HTTP_RETRIES  = 4      # total attempts (1 try + 3 retries)
+ERA5_NODE_DEG        = 0.1    # native grid spacing (degrees)
+ERA5_URL             = "https://archive-api.open-meteo.com/v1/archive"
+HTTP_TIMEOUT         = 30     # seconds per request
+HTTP_RETRIES         = 5      # total attempts (1 try + 4 retries)
+HTTP_REQUEST_DELAY_S = 0.5    # sleep before every HTTP call (throttle: ≤2 req/s per worker)
+# 429 "Too Many Requests" means the quota window (per-minute or hourly) is exhausted.
+# Wait long enough for the window to reset before retrying — not just a few seconds.
+HTTP_429_WAITS = (60, 120, 240, 480, 600)   # seconds: ~1 min → 10 min
 
 
 # ---------------------------------------------------------------------------
-# HTTP helper (retries with exponential back-off)
+# HTTP helper (retries with exponential back-off; 429-aware)
 # ---------------------------------------------------------------------------
 
 def _http_get(url: str, params=None) -> object:
-    """GET JSON from url with retry on 429 / 5xx."""
+    """
+    GET JSON from url with retry.
+
+    429 (rate-limit): waits HTTP_429_WAITS[k] seconds (60 → 600 s) so the
+    quota window has time to reset before the next attempt.
+
+    5xx (server error): short exponential back-off (3 → 6 → 12 → 24 s).
+    """
     import requests
     last: Optional[Exception] = None
     for k in range(HTTP_RETRIES):
         try:
             r = requests.get(url, params=params, timeout=HTTP_TIMEOUT)
-            if r.status_code == 429 or r.status_code >= 500:
+            if r.status_code == 429:
+                wait = HTTP_429_WAITS[min(k, len(HTTP_429_WAITS) - 1)]
+                print(f"    [ERA5] HTTP 429 (rate-limit) — quota window active; "
+                      f"waiting {wait}s before retry {k+1}/{HTTP_RETRIES} ...")
+                time.sleep(wait)
+                last = RuntimeError("HTTP 429")
+                continue
+            if r.status_code >= 500:
                 raise RuntimeError(f"HTTP {r.status_code}")
             r.raise_for_status()
             return r.json()
         except Exception as e:
             last = e
-            wait = min(60, 3 * 2 ** k)
+            wait = min(30, 3 * 2 ** k)   # short back-off for non-429 errors
             print(f"    [ERA5] HTTP retry {k+1}/{HTTP_RETRIES} in {wait}s: {e}")
             time.sleep(wait)
     raise RuntimeError(f"GET {url} failed after {HTTP_RETRIES} tries: {last}")
@@ -136,6 +154,7 @@ class Era5Land:
                     self.mem[(i, j, y, m)] = (float("nan"), float("nan"))
                 continue
 
+            time.sleep(HTTP_REQUEST_DELAY_S)   # throttle: ≤2 req/s per worker
             payload = _http_get(ERA5_URL, params=dict(
                 latitude=",".join(f"{i * ERA5_NODE_DEG:.4f}" for i, _ in chunk),
                 longitude=",".join(f"{j * ERA5_NODE_DEG:.4f}" for _, j in chunk),

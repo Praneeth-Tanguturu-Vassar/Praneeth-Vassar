@@ -257,11 +257,11 @@ def evaluate_frozen_probe(
 
             # Mean NDVI over valid (unmasked) timesteps — band index 16
             x_np  = batch["x"].cpu().numpy()           # (B, T, 17)
-            bm_np = batch["band_mask"].cpu().numpy()   # (B, T, 17)  True = valid
+            bm_np = batch["band_mask"].cpu().numpy()   # (B, T, 17)  float32: 1=missing, 0=valid
             for b in range(x_np.shape[0]):
                 ndvi_col = x_np[b, :, NDVI_IDX]
                 mask_col = bm_np[b, :, NDVI_IDX]
-                valid_v  = ndvi_col[mask_col]
+                valid_v  = ndvi_col[mask_col < 0.5]   # 1=missing → invert to select valid
                 ndvi_vals.append(float(np.mean(valid_v)) if len(valid_v) else float("nan"))
 
             n_so_far += emb.shape[0]

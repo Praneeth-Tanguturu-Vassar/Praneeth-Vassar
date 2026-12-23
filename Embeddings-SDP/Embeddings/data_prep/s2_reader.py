@@ -6,10 +6,10 @@ SOURCE: Ported from geo_emb_sdp_pipeline/Embeddings_v2/Embeddings/SatelliteDataF
         adapted to the SDP directory structure (year/month/day/granule).
 
 Cloud masking — SCL-based (instead of Cloud Score+ used in GEE):
-    Reject: SCL classes {8,9}            (cloud medium/high probability)
+    Reject: SCL classes {3,8,9,10}       (cloud shadow, cloud medium/high probability, thin cirrus)
     Good:   SCL classes {4,5,6}         (vegetation, bare soil, water)
-    OK:     SCL classes {0,1,2,3,7,10,11} (all others — medium priority, used if no Good obs)
-    For equal SCL rank, lowest B2 (blue reflectance) wins (haze/cloud-edge tiebreaker).
+    OK:     SCL classes {0,1,2,7,11}    (all others — medium priority, used if no Good obs)
+    For equal SCL rank, highest B2 (blue reflectance) wins (tiebreaker).
 
 BOA offset (+1000):
     Products from L2A processing baseline ≥ 04.00 (from 2022-01-25) have an extra +1000
@@ -41,8 +41,13 @@ from data_prep.file_io import read_to_grid
 # ---------------------------------------------------------------------------
 
 # SCL class sets (Sentinel-2 Scene Classification Layer)
-SCL_REJECT = frozenset({8, 9})                  # cloud medium/high probability only
+SCL_REJECT = frozenset({3, 8, 9, 10})           # cloud shadow, cloud med/high prob, thin cirrus
 SCL_GOOD   = frozenset({4, 5, 6})               # vegetation, bare soil, water (best observations)
+
+# Pre-converted lists for np.isin() — frozenset→list conversion is O(n) and
+# was previously done on every product inside the inner loop. Done once here.
+_SCL_GOOD_LIST   = list(SCL_GOOD)    # [4, 5, 6]
+_SCL_REJECT_LIST = list(SCL_REJECT)  # [3, 8, 9, 10]
 
 # Products from baseline ≥ 04.00 (25 Jan 2022 onwards) have +1000 BOA offset
 S2_BASELINE4_START = dt.date(2022, 1, 25)
@@ -185,7 +190,7 @@ def s2_dekad_composite(
     Per-pixel clearest Sentinel-2 observation in one dekad window.
 
     For each pixel, the observation with the best SCL class is chosen.
-    Within the same class, lowest B2 (blue) wins (cloud/haze tiebreaker).
+    Within the same class, highest B2 (blue) wins (tiebreaker).
 
     Args:
         s2_idx    Index from scan_s2_dir().
@@ -202,15 +207,21 @@ def s2_dekad_composite(
     H, W = shape
     INT16_MISSING = -32768
 
+    # Pre-parse slot boundaries once — avoids fromisoformat() on every date in the index
+    slot_start = dt.date.fromisoformat(slot["start"])
+    slot_end   = dt.date.fromisoformat(slot["end"])
+
     best_rank = np.zeros((H, W), np.int8)       # 0 = nothing yet
-    best_b2   = np.full((H, W), np.inf, np.float32)
+    best_b2   = np.full((H, W), -np.inf, np.float32)
     out       = np.full((10, H, W), np.nan, np.float32)
     doy       = np.full((H, W), INT16_MISSING, np.int16)
 
     for date_str, prods in s2_idx.items():
-        if not _in_slot(date_str, slot):
+        # Parse date once — reused for both the slot check and d_off (was parsed twice before)
+        d = dt.date(int(date_str[:4]), int(date_str[4:6]), int(date_str[6:8]))
+        if not (slot_start <= d < slot_end):
             continue
-        d_off = (dt.date(int(date_str[:4]), int(date_str[4:6]), int(date_str[6:8])) - p0).days
+        d_off = (d - p0).days
 
         for prod_key, bands in prods.items():
             # Need at least 9/10 S2 bands (allows one corrupted/missing band file)
@@ -243,8 +254,8 @@ def s2_dekad_composite(
             # SCL-based ranking
             if scl is not None:
                 s = np.where(np.isfinite(scl), scl, 0).astype(np.int16)
-                rank = np.where(np.isin(s, list(SCL_GOOD)), 2, 1).astype(np.int8)
-                rank[np.isin(s, list(SCL_REJECT))] = 0
+                rank = np.where(np.isin(s, _SCL_GOOD_LIST), 2, 1).astype(np.int8)
+                rank[np.isin(s, _SCL_REJECT_LIST)] = 0
             else:
                 # No SCL: treat all pixels as usable but lowest priority
                 rank = np.ones((H, W), np.int8)
@@ -254,15 +265,16 @@ def s2_dekad_composite(
             if not rank.any():
                 continue
 
-            # Remove BOA +1000 offset if needed
-            off = _boa_offset(prod_key, date_str, arr[0], rank == 2)
-            if off:
-                arr -= off
-                arr = np.clip(arr, 0, None)   # reflectance cannot be negative after BOA subtraction
+            # TEMPORARILY DISABLED — BOA +1000 offset assumed already applied to raw data.
+            # Re-enable if working with fresh L2A tiles from baseline ≥ 04.00 (post 2022-01-25).
+            # off = _boa_offset(prod_key, date_str, arr[0], rank == 2)
+            # if off:
+            #     arr -= off
+            #     arr = np.clip(arr, 0, None)   # reflectance cannot be negative after BOA subtraction
 
-            # Per-pixel: update where this observation is better (higher rank, or same rank + lower B2)
-            b2     = np.where(np.isfinite(arr[0]), arr[0], np.inf)
-            better = (rank > best_rank) | ((rank == best_rank) & (rank > 0) & (b2 < best_b2))
+            # Per-pixel: update where this observation is better (higher rank, or same rank + higher B2)
+            b2     = np.where(np.isfinite(arr[0]), arr[0], -np.inf)
+            better = (rank > best_rank) | ((rank == best_rank) & (rank > 0) & (b2 > best_b2))
             if better.any():
                 out[:, better]   = arr[:, better]
                 best_rank[better] = rank[better]
