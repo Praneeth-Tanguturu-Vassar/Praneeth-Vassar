@@ -1,0 +1,27 @@
+{
+    "_comment": "AP district list — single source of truth for Embeddings-SDP inference runs.",
+    "_usage":   "Referenced by ap_embeddings.json and ap_pipeline.json.",
+    "_paths":   "s2_root = india_root/AP/{name}/s2_subfolder  (used in ap_embeddings.json folder_paths)",
+    "_note":    "shp_value must match the 'district_n' column in AP.shp exactly. Verify with:\n             python -c \"import geopandas as gpd; print(sorted(gpd.read_file('<shapefile>')['district_n'].unique()))\"",
+
+    "india_root":       "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India",
+    "shapefile":        "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/shape_files/AP/AP.shp",
+    "shp_column":       "district_n",
+    "state":            "AP",
+    "s2_subfolder":     "Sentinel2",
+    "s1_subfolder":     "SENTINEL1",
+    "output_subfolder": "output",
+
+    "districts": [
+        { "name": "Nandyal",                     "shp_value": "Nandyal",                     "enabled": true },
+        { "name": "Tirupati",                    "shp_value": "Tirupati",                    "enabled": true },
+        { "name": "Ananthapuramu",               "shp_value": "Ananthapuramu",               "enabled": true },
+        { "name": "Prakasam",                    "shp_value": "Prakasam",                    "enabled": true },
+        { "name": "West_Godavari",               "shp_value": "West Godavari",               "enabled": true },
+        { "name": "Y_S_R_",                      "shp_value": "Y.S.R.",                      "enabled": true },
+        { "name": "Sri_Potti_Sriramulu_Nellore", "shp_value": "Sri Potti Sriramulu Nellore", "enabled": true },
+        { "name": "Sri_Sathya_Sai",              "shp_value": "Sri Sathya Sai",              "enabled": true },
+        { "name": "Alluri_Sitharama_Raju",       "shp_value": "Alluri Sitharama Raju",       "enabled": true },
+        { "name": "Polavaram",                   "shp_value": "Polavaram",                   "enabled": true }
+    ]
+}

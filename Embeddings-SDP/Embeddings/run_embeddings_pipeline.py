@@ -7,12 +7,12 @@ defined under "folder_paths" in a JSON config file.
 
 Usage
 -----
-    python run_embeddings_pipeline.py                    # uses config.json
-    python run_embeddings_pipeline.py my_config.json     # custom config file
+    python run_embeddings_pipeline.py                           # uses configs/embeddings.json
+    python run_embeddings_pipeline.py configs/nandyal_embeddings.json  # named config
 
 How it works
 ------------
-1.  Reads config.json (or the path you pass).
+1.  Reads configs/embeddings.json (or the path you pass).
 2.  Merges "base_config" with each entry in "folder_paths" (job-level keys
     override base-level keys).
 3.  Runs all jobs in parallel (up to "parallel_jobs" at a time).
@@ -241,8 +241,17 @@ def main(argv=None):
     if argv is None:
         argv = sys.argv[1:]
 
+    import argparse
+    parser = argparse.ArgumentParser(description="Embeddings-SDP pipeline")
+    parser.add_argument("config", nargs="?", default="configs/embeddings.json",
+                        help="Path to JSON config (default: configs/embeddings.json)")
+    parser.add_argument("--district", metavar="NAME",
+                        help="Run only the district whose 'name' matches NAME (case-insensitive). "
+                             "Example: --district Nandyal")
+    args = parser.parse_args(argv)
+
     # ---- load config ----
-    config_path = Path(argv[0]) if argv else Path("config.json")
+    config_path = Path(args.config)
     if not config_path.exists():
         print(f"ERROR: config file not found: {config_path}", file=sys.stderr)
         sys.exit(1)
@@ -258,6 +267,17 @@ def main(argv=None):
     if not folder_paths:
         print("ERROR: 'folder_paths' list is empty in config", file=sys.stderr)
         sys.exit(1)
+
+    # ---- optional single-district filter ----
+    if args.district:
+        folder_paths = [j for j in folder_paths
+                        if j.get("name", "").lower() == args.district.lower()]
+        if not folder_paths:
+            print(f"ERROR: no district named '{args.district}' found in config. "
+                  f"Available: {[j.get('name') for j in top.get('folder_paths', [])]}",
+                  file=sys.stderr)
+            sys.exit(1)
+        print(f"  [filter] Running district: {args.district}")
 
     # ---- set up logging ----
     log_root = Path(base_config.get("log_dir", "logs"))
