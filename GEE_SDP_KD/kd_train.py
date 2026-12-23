@@ -1011,19 +1011,21 @@ _last_eval_eff_rank = None
 #   val_cos_sim on held-out shards catches that: if training loss keeps
 #   dropping but val_cos_sim stops improving, the model is overfitting.
 # ---------------------------------------------------------------------------
-best_val_cos_sim = -1.0           # tracks best val cosine similarity seen
-best_val_bacc    = -1.0           # tracks best val bacc seen (probe on val)
+best_val_cos_sim      = -1.0  # tracks best val cosine similarity seen (early stopping)
+best_checkpoint_score = -1.0  # tracks best checkpoint score: val_cos + val_r2_ndvi - overfit_pen
 no_improve_count = 0 if args.resume_best else (
     _resume_ck.get("no_improve_count", 0) if _resume_ck else 0
 )
 # Restore val tracking from checkpoint if resuming
 if _resume_ck:
-    best_val_cos_sim = _resume_ck.get("best_val_cos_sim", -1.0)
-    best_val_bacc    = _resume_ck.get("best_val_bacc",    -1.0)
+    best_val_cos_sim      = _resume_ck.get("best_val_cos_sim", -1.0)
+    # support old checkpoints that stored best_val_bacc instead
+    best_checkpoint_score = _resume_ck.get("best_checkpoint_score",
+                            _resume_ck.get("best_val_bacc", -1.0))
 
 _es_patience = args.patience if args.patience is not None else TR.get("early_stop_patience", 15)
 print(f"  Early stopping patience : {_es_patience} epochs (on val_cos_sim)")
-print(f"  Model selection         : save best.pt when val_bacc improves")
+print(f"  Model selection         : save best.pt when (val_cos + val_r2_ndvi - overfit_pen) improves")
 
 log_file = open(run_dir / "train_log.jsonl", "a")
 
@@ -1032,7 +1034,7 @@ for epoch in range(start_epoch, TR["epochs"]):
     # ----- Epoch header -----
     print(f"\n{'─'*70}")
     print(f"EPOCH {epoch:04d} / {TR['epochs']-1:04d}  |  "
-          f"best_score={best_val_bacc:.4f}  best_val_cos={best_val_cos_sim:.4f}  "
+          f"best_score={best_checkpoint_score:.4f}  best_val_cos={best_val_cos_sim:.4f}  "
           f"lr={optimizer.param_groups[0]['lr']:.2e}")
     print(f"{'─'*70}")
 

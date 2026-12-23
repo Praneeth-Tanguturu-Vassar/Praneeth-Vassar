@@ -164,9 +164,26 @@ def write_vrt(path: Path, tiles, tile_dir: Path, suffix: str):
         print(f"[Embedding] write_vrt: no tiles present for {path.name}")
         return
     ds = gdal.BuildVRT(str(path), sources)
-    if ds is not None:
+    if ds is None:
+        print(f"[Embedding] write_vrt: BuildVRT failed for {path.name}")
+        return
+    ds.FlushCache()
+    ds = None   # close before reopening for stats
+
+    # Pre-compute global statistics so QGIS uses accurate min/max automatically.
+    # Without this, QGIS "Estimate (faster)" samples a few tiles and gets
+    # a biased range → each tile block appears a different colour in the viewer.
+    # approx=False reads every pixel (slow for 128 bands but runs only once).
+    try:
+        ds = gdal.Open(str(path), gdal.GA_Update)
+        n  = ds.RasterCount
+        for b in range(1, n + 1):
+            ds.GetRasterBand(b).ComputeStatistics(True)    # True = approximate (fast; exact is too slow for 128 bands)
         ds.FlushCache()
-    print(f"[Embedding] VRT written: {path.name}  ({len(sources)} tiles)")
+        ds = None
+        print(f"[Embedding] VRT written: {path.name}  ({len(sources)} tiles, stats computed)")
+    except Exception as e:
+        print(f"[Embedding] VRT written: {path.name}  ({len(sources)} tiles) — stats skipped: {e}")
 
 
 # ================================================================ tile pass

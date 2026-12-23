@@ -112,8 +112,9 @@ sdp:
 training:
   seed:                42        # random seed (for reproducibility)
   device:              "cuda:0"  # force GPU 0 (~8.5 GiB free after tritonserver)
-  epochs:              500       # extended: 5× Rajesh; noise fires at ep50 (10%), patience via --patience CLI
-  batch_size:          64        # ~3.3 GiB activations + ~1.5 GiB fixed ≈ 4 GiB total on GPU 0
+  epochs:              500       # extended: 5× Rajesh; noise fires at ep50 (10%)
+  early_stop_patience: 45       # must be > check_epoch(28) so training survives noise injection and recovery
+  batch_size:          128       # ~6.6 GiB activations + ~1.5 GiB fixed ≈ 8 GiB total on GPU 0
   num_workers:         8         # parallel data-loading workers (agri-cluster has many cores)
   max_sequence_length: 72        # max timesteps — matches teacher checkpoint (24 months × 3 dekads)
   warmup_frac:         0.05      # fraction of total steps for LR warmup
@@ -178,9 +179,8 @@ ssl_window:
 # Gaussian noise to all student encoder weights (once only).
 # -----------------------------------------------------------------------------
 noise_trigger:
-  check_epoch:        50     # fires ONCE at ep50; for 500 epochs this is 10% through —
-                             # early enough to kick eff_rank if it stalls, late enough
-                             # that the model has had 10 eval checkpoints to stabilise first.
+  check_epoch:        28     # fires ONCE at ep28; eff_rank already declining (25.74→25.31)
+                             # so firing early to kick it before it drops further.
   eff_rank_min_delta: 0.1    # was 0.5 — realistic threshold for slow eff_rank growth
   noise_scale:        0.02   # noise = noise_scale * std(param) * N(0,1) per weight
 
