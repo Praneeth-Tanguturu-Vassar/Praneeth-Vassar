@@ -1244,9 +1244,11 @@ for epoch in range(start_epoch, TR["epochs"]):
         # projector and curve_head also need train() after any eval path)
         projector.train(); curve_head.train()
 
-        is_best = probe["score"] > best_val_bacc
+        _overfit_pen   = max(0.0, (probe.get("overfit_gap") or 0.0) - 0.15) * 0.5
+        _new_ckpt_score = val_cos + (probe.get("val_r2_ndvi") or 0.0) - _overfit_pen
+        is_best = _new_ckpt_score > best_checkpoint_score
         if is_best:
-            best_val_bacc = probe["score"]
+            best_checkpoint_score = _new_ckpt_score
 
         def _cmp(v, b):
             if v is None or b is None or not np.isfinite(float(v if v is not None else float("nan"))):
@@ -1259,7 +1261,7 @@ for epoch in range(start_epoch, TR["epochs"]):
         print(f"  TRAIN bacc      : {probe['train_bacc']}  (probe on training pixels)")
         print(f"  TRAIN eta2      : {_cmp(probe['train_eta2'],      b.get('eta2'))}")
         print(f"  VAL   eff_rank  : {_cmp(probe['val_eff_rank'],    b.get('eff_rank'))}")
-        print(f"  VAL   bacc      : {_cmp(probe['val_bacc'],        b.get('bacc'))}  {'← BEST MODEL' if is_best else ''}")
+        print(f"  VAL   bacc      : {_cmp(probe['val_bacc'],        b.get('bacc'))}")
         print(f"  VAL   eta2      : {_cmp(probe['val_eta2'],        b.get('eta2'))}")
         print(f"  VAL   r2_ndvi   : {probe['val_r2_ndvi']}  (Ridge, NDVI band 16)")
         print(f"  Overfit gap     : {probe['overfit_gap']}  "
@@ -1267,9 +1269,9 @@ for epoch in range(start_epoch, TR["epochs"]):
         print(f"  Health          : {'OK' if probe['health_ok'] else '⚠ PENALTY -1.0'}  "
               f"(val_eff_rank={probe['val_eff_rank']} >= "
               f"{0.70 * (base_eval.get('eff_rank') or 1):.1f}?)")
-        print(f"  Score           : {probe['score']:.4f}  "
-              f"(val_bacc + val_r2_ndvi − health_pen)")
-        print(f"  Best score      : {best_val_bacc:.4f}")
+        print(f"  Score (new)     : {_new_ckpt_score:.4f}  "
+              f"(val_cos + val_r2_ndvi − overfit_pen)  {'← BEST MODEL' if is_best else ''}")
+        print(f"  Best score      : {best_checkpoint_score:.4f}")
         print(f"  Probe time      : {time.time() - _t0_probe:.1f}s")
         print(f"  ──────────────────────────────────────────────────────")
 
@@ -1348,7 +1350,7 @@ for epoch in range(start_epoch, TR["epochs"]):
         "train_loss":            epoch_loss,
         "val_cos_sim":           val_cos,
         "best_val_cos_sim":      best_val_cos_sim,
-        "best_val_bacc":         best_val_bacc,
+        "best_checkpoint_score": best_checkpoint_score,
         "global_step":           global_step,
         "kd_weight":             kd_w,
         "noise_applied":         _noise_applied,
@@ -1388,7 +1390,7 @@ for epoch in range(start_epoch, TR["epochs"]):
     if no_improve_count >= _es_patience:
         print(f"\n{'!'*70}")
         print(f"  EARLY STOPPING — no improvement for {no_improve_count} consecutive epochs")
-        print(f"  Patience : {_es_patience}  |  Best score : {best_val_bacc:.4f}  "
+        print(f"  Patience : {_es_patience}  |  Best score : {best_checkpoint_score:.4f}  "
               f"Best val_cos : {best_val_cos_sim:.4f}")
         print(f"{'!'*70}")
         break
@@ -1400,7 +1402,7 @@ for epoch in range(start_epoch, TR["epochs"]):
 print("\n" + "="*70)
 print("SECTION 14: TRAINING COMPLETE")
 print("="*70)
-print(f"  Best val_bacc  : {best_val_bacc:.4f}  (model selection — save best.pt criterion)")
+print(f"  Best score     : {best_checkpoint_score:.4f}  (val_cos + val_r2_ndvi − overfit_pen)")
 print(f"  Best val_cos   : {best_val_cos_sim:.4f}  (early-stopping criterion)")
 print(f"  Total epochs   : {TR['epochs']}")
 print(f"  Total steps    : {global_step}")
@@ -1416,7 +1418,7 @@ print(f"                     --out-dir   <output_dir>")
 print("="*70)
 
 _text_log.write(
-    f"\n# Training complete — best_val_bacc={best_val_bacc:.4f} "
+    f"\n# Training complete — best_score={best_checkpoint_score:.4f} "
     f"best_val_cos={best_val_cos_sim:.4f} "
     f"total_epochs={TR['epochs']} total_steps={global_step}\n"
 )
