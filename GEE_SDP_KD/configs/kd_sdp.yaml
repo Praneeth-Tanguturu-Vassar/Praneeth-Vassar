@@ -111,9 +111,9 @@ sdp:
 # -----------------------------------------------------------------------------
 training:
   seed:                42        # random seed (for reproducibility)
-  device:              "cuda"    # RTX A4000 (16 GB) — force CUDA
+  device:              "cuda:0"  # force GPU 0 (~8.5 GiB free after tritonserver)
   epochs:              100       # 2× Rajesh (more data, more epochs)
-  batch_size:          512       # RTX A4000 16 GB: 4× Rajesh batch → higher GPU util
+  batch_size:          128       # reduced from 512: GPU 0 only has ~8.5 GiB free (tritonserver holds 6.9 GiB)
   num_workers:         8         # parallel data-loading workers (agri-cluster has many cores)
   max_sequence_length: 72        # max timesteps — matches teacher checkpoint (24 months × 3 dekads)
   warmup_frac:         0.05      # fraction of total steps for LR warmup
