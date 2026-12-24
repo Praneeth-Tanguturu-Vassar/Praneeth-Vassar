@@ -114,7 +114,7 @@ training:
   device:              "cuda:0"  # force GPU 0 (~8.5 GiB free after tritonserver)
   epochs:              500       # extended: 5× Rajesh; noise fires at ep50 (10%)
   early_stop_patience: 45       # must be > check_epoch(28) so training survives noise injection and recovery
-  batch_size:          128       # ~6.6 GiB activations + ~1.5 GiB fixed ≈ 8 GiB total on GPU 0
+  batch_size:          192       # 128→192: uses ~4 GiB more → ~10 GiB activations + ~1.5 GiB fixed ≈ 11.5 GiB total
   num_workers:         8         # parallel data-loading workers (agri-cluster has many cores)
   max_sequence_length: 72        # max timesteps — matches teacher checkpoint (24 months × 3 dekads)
   warmup_frac:         0.05      # fraction of total steps for LR warmup
