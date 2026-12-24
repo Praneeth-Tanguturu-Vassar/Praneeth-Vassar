@@ -158,18 +158,31 @@ loss_weights:
   mae:       1.0    # MAE reconstruction loss weight
   bt:        1.0    # Barlow Twins loss weight (was 0.5 — doubled to push eff_rank higher, reduce block artifacts)
   curve:     0.2    # Curve (phenology) loss weight
-  kd_start:  3.0    # KD loss weight at epoch 0 (was 2.0 — stronger teacher supervision early)
-  kd_end:    0.7    # KD loss weight at final epoch (was 0.5 — keep teacher guidance higher at end)
+  kd_start:  1.0    # KD loss weight at epoch 0 — matches Rajesh's ssl_ap.yaml exactly (was 3.0)
+  kd_end:    0.2    # KD loss weight at final epoch — matches Rajesh (was 0.7; 5× too strong)
 
 
 # -----------------------------------------------------------------------------
 # SSL window config — controls two-view masking for MAE and Barlow Twins
 # -----------------------------------------------------------------------------
 ssl_window:
+  # Variable window lengths — matches Rajesh's teacher training (ssl_ap.yaml).
+  # Each training step randomly picks L months from this list (weighted).
+  # Training on 1-12 month windows teaches the student to handle kharif (5-6 mo),
+  # rabi (4-5 mo) and full-year contexts — same regime the teacher was trained on.
+  lengths:  [1, 2, 3, 4, 6, 9, 12]   # window sizes in months
+  weights:  [1, 1, 2, 1, 2, 1,  1]   # 3-month and 6-month sampled 2× more (Rajesh)
+
   mask_ratio:        0.75   # fraction of observed tokens hidden per view
   strategy_probs:    [0.2, 0.2, 0.2, 0.2, 0.2]  # random / channel_groups / contiguous / timesteps / optical_blackout
   view_keep_optical: [0.4, 1.0]   # each view keeps this fraction of optical timesteps
   view_keep_radar:   [0.5, 1.0]   # each view keeps this fraction of radar timesteps
+
+  # Independent DW dropout (Rajesh's p_view_no_dw=0.5).
+  # For this fraction of pixels, ALL Dynamic World tokens are blanked (DW=9)
+  # regardless of optical availability. Forces the encoder to produce good
+  # embeddings WITHOUT DW — matching the student's inference regime (DW always=9).
+  p_view_no_dw: 0.5
 
 
 # -----------------------------------------------------------------------------

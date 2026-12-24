@@ -454,10 +454,13 @@ LSS    = C["loss"]
 STU    = C["student"]
 LW     = C.get("loss_weights", {"mae": 1.0, "bt": 0.5, "curve": 0.2,
                                  "kd_start": 1.0, "kd_end": 0.1})
-SSL_CFG = C.get("ssl_window",  {"mask_ratio": 0.75,
+SSL_CFG = C.get("ssl_window",  {"lengths": [1, 2, 3, 4, 6, 9, 12],
+                                  "weights": [1, 1, 2, 1, 2, 1, 1],
+                                  "mask_ratio": 0.75,
                                   "strategy_probs": [0.2, 0.2, 0.2, 0.2, 0.2],
                                   "view_keep_optical": [0.4, 1.0],
-                                  "view_keep_radar": [0.5, 1.0]})
+                                  "view_keep_radar": [0.5, 1.0],
+                                  "p_view_no_dw": 0.5})
 NOISE   = C.get("noise_trigger", {"check_epoch": 7,
                                     "eff_rank_min_delta": 0.5,
                                     "noise_scale": 0.02})
@@ -483,7 +486,10 @@ print(f"  loss type (KD)     : {LSS['type']}")
 print(f"  student init       : {STU['init']}")
 print(f"  loss_weights       : mae={LW['mae']} bt={LW['bt']} curve={LW['curve']} "
       f"kd={LW['kd_start']}→{LW['kd_end']}")
+print(f"  window lengths     : {SSL_CFG.get('lengths', 'full')}")
+print(f"  window weights     : {SSL_CFG.get('weights', 'uniform')}")
 print(f"  mask_ratio         : {SSL_CFG['mask_ratio']}")
+print(f"  p_view_no_dw       : {SSL_CFG.get('p_view_no_dw', 0.0)}")
 print(f"  noise trigger epoch: {NOISE['check_epoch']}")
 print(f"  max_shards (eff.)  : {max_shards_to_use}")
 print("SECTION 3: ✓ Configuration loaded\n")
@@ -1069,21 +1075,26 @@ for epoch in range(start_epoch, TR["epochs"]):
             g["lr"] = OPT["lr"] * lr_scale
 
         # ----- Build two-view SSL batch from the standard SDP batch -----
+        # make_two_view_batch samples a random window length (cfg.lengths),
+        # slices both SDP and GEE sides to that window, and applies
+        # optical/radar dropout + independent DW blanking (p_view_no_dw).
         ssl = make_two_view_batch(batch, SSL_CFG, SSL_RNG)
 
         # ----- Move all tensors to device -----
         latlon     = ssl["latlon"].to(DEVICE)          # (B, 2)
-        months     = ssl["months"].to(DEVICE)          # (B, T)
+        months     = ssl["months"].to(DEVICE)          # (B, L*3)  SDP, windowed
 
-        full_x     = ssl["full_x"].to(DEVICE)          # (B, T, 17)  SDP
-        full_bm    = ssl["full_band_mask"].to(DEVICE)  # (B, T, 17)  SDP
-        full_dw    = ssl["full_dw"].to(DEVICE)         # (B, T)      SDP
+        full_x     = ssl["full_x"].to(DEVICE)          # (B, L*3, 17)  SDP windowed
+        full_bm    = ssl["full_band_mask"].to(DEVICE)  # (B, L*3, 17)  SDP windowed
+        full_dw    = ssl["full_dw"].to(DEVICE)         # (B, L*3)      SDP windowed
 
-        # GEE tensors for teacher (same pixel, different preprocessing)
-        gee_x      = batch["gee_x"].to(DEVICE)             # (B, T, 17)
-        gee_bm     = batch["gee_band_mask"].to(DEVICE)     # (B, T, 17)
-        gee_dw     = batch["gee_dw"].to(DEVICE)            # (B, T)
-        gee_months = batch["gee_months"].to(DEVICE)        # (B, T) actual GEE acquisition DOY
+        # GEE tensors for teacher — windowed to same L months as SDP above
+        # (make_two_view_batch slices gee_x/gee_dw/gee_band_mask/gee_months
+        #  with identical per-pixel start indices so KD compares matched windows)
+        gee_x      = ssl["gee_x"].to(DEVICE)           # (B, L*3, 17)
+        gee_bm     = ssl["gee_band_mask"].to(DEVICE)   # (B, L*3, 17)
+        gee_dw     = ssl["gee_dw"].to(DEVICE)          # (B, L*3)
+        gee_months = ssl["gee_months"].to(DEVICE)      # (B, L*3) actual GEE DOY
 
         a_x        = ssl["a_x"].to(DEVICE)
         a_bm       = ssl["a_band_mask"].to(DEVICE)

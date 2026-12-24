@@ -44,13 +44,18 @@ def _drop_observations(band_mask_np: np.ndarray,
                         dw_np: np.ndarray,
                         keep_optical_range: tuple,
                         keep_radar_range: tuple,
-                        rng: np.random.Generator) -> tuple:
+                        rng: np.random.Generator,
+                        p_view_no_dw: float = 0.0) -> tuple:
     """
     Randomly hide some observed optical and radar timesteps.
 
     For each pixel, draw a random keep-fraction from [min, max] and
     independently decide per-timestep whether to drop that observation.
     Dropped positions get band_mask=1 (hide) and dw=DW_MISSING.
+
+    p_view_no_dw: fraction of pixels whose DW is completely blanked
+    INDEPENDENT of optical availability (Rajesh's design: 0.5).
+    Forces the encoder to embed without DW — matches inference (DW always=9).
 
     Returns updated (band_mask, dw) copies.
     """
@@ -71,7 +76,14 @@ def _drop_observations(band_mask_np: np.ndarray,
     )
 
     dw = dw_np.copy()
-    dw[drop_o] = DW_MISSING   # DW is tied to optical availability
+    dw[drop_o] = DW_MISSING   # DW tied to optical availability
+
+    # Independent DW blanking: p_view_no_dw fraction of pixels lose ALL DW.
+    # This is separate from optical drop — it fires even when optical is present.
+    if p_view_no_dw > 0.0:
+        no_dw = rng.random(B) < p_view_no_dw  # (B,) bool
+        dw[no_dw] = DW_MISSING
+
     return band_mask, dw
 
 
@@ -80,44 +92,113 @@ def make_two_view_batch(batch: dict, cfg: dict,
     """
     Transform a standard SDPPixelDataset batch into a two-view SSL batch.
 
+    Variable window lengths (cfg.lengths + cfg.weights):
+        Each call randomly picks L months from the lengths list (weighted).
+        Per pixel, an independent random start month is drawn so different
+        pixels in the same batch see different seasonal segments.
+        Both SDP and GEE sides are sliced to the same window so the KD loss
+        still compares matched temporal contexts.
+        Matches Rajesh's teacher training (ssl_ap.yaml: lengths [1..12]).
+
     Args:
-        batch   dict from sdp_collate_fn:
-                    x          (B, T, 17)  float32  normalized, NaN->0
-                    dw         (B, T)      int64
-                    latlon     (B, 2)      float32
-                    months     (B, T)      float32
-                    band_mask  (B, T, 17)  float32  1=missing
+        batch   dict from paired_collate_fn:
+                    x, dw, band_mask, months          SDP side (B, T, *)
+                    gee_x, gee_dw, gee_band_mask,
+                    gee_months                         GEE side (B, T, *)
+                    latlon                             (B, 2)
         cfg     dict  the ssl_window section from kd_sdp.yaml
         rng     np.random.Generator
 
     Returns dict with keys
-        a_x, a_band_mask, a_dw   (B,T,17 / B,T)  view A input tensors
-        a_mae_tok                (B,T,10) bool np  which tokens MAE hides in A
-        b_x, b_band_mask, b_dw                    view B input tensors
-        b_mae_tok                                  which tokens MAE hides in B
-        full_x, full_band_mask, full_dw           original (unmodified) tensors
+        a_x, a_band_mask, a_dw   (B,L*3,17 / B,L*3)  view A input tensors
+        a_mae_tok                (B,L*3,10) bool np
+        b_x, b_band_mask, b_dw                        view B input tensors
+        b_mae_tok
+        full_x, full_band_mask, full_dw               SDP (windowed, unmasked)
+        gee_x, gee_band_mask, gee_dw, gee_months      GEE windowed (for KD loss)
         latlon   (B, 2)
-        months   (B, T)
+        months   (B, L*3)   SDP months for the chosen window
         curves   (B, 12, 3)   monthly NDVI / VV / VH targets for CurveHead
         ctx      (B, 1)       window length / 12.0 for CurveHead
     """
-    x_np        = batch["x"].numpy()            # (B, T, 17)
-    dw_np       = batch["dw"].numpy()           # (B, T)
-    band_mask_np= batch["band_mask"].numpy()    # (B, T, 17)
-    B, T, _     = x_np.shape
+    x_np         = batch["x"].numpy()             # (B, T, 17)
+    dw_np        = batch["dw"].numpy()             # (B, T)
+    band_mask_np = batch["band_mask"].numpy()      # (B, T, 17)
+    months_np    = batch["months"].numpy()         # (B, T)
+    gee_x_np     = batch["gee_x"].numpy()          # (B, T, 17)
+    gee_dw_np    = batch["gee_dw"].numpy()         # (B, T)
+    gee_bm_np    = batch["gee_band_mask"].numpy()  # (B, T, 17)
+    gee_mo_np    = batch["gee_months"].numpy()     # (B, T)
+    B, T, _      = x_np.shape
 
-    keep_opt    = tuple(cfg.get("view_keep_optical", [0.4, 1.0]))
-    keep_rad    = tuple(cfg.get("view_keep_radar",   [0.5, 1.0]))
-    mask_ratio  = float(cfg.get("mask_ratio", 0.75))
-    strat_probs = list(cfg.get("strategy_probs", [0.2, 0.2, 0.2, 0.2, 0.2]))
+    keep_opt     = tuple(cfg.get("view_keep_optical", [0.4, 1.0]))
+    keep_rad     = tuple(cfg.get("view_keep_radar",   [0.5, 1.0]))
+    mask_ratio   = float(cfg.get("mask_ratio", 0.75))
+    strat_probs  = list(cfg.get("strategy_probs", [0.2, 0.2, 0.2, 0.2, 0.2]))
+    p_no_dw      = float(cfg.get("p_view_no_dw", 0.0))
+
+    # ------------------------------------------------------------------
+    # Variable window length — Rajesh's ssl_ap.yaml design.
+    # Sample one L per batch, then per-pixel random start months.
+    # Both SDP and GEE sides are sliced identically so the KD loss
+    # still compares the same temporal segment.
+    # ------------------------------------------------------------------
+    P = _PASSES_PER_MONTH   # 3 dekads per month
+    n_months_total = T // P  # e.g. 12 for a 12-month shard
+
+    _lengths = cfg.get("lengths")
+    if _lengths and len(_lengths) > 0:
+        # Clamp requested lengths to available data
+        valid_L = [l for l in _lengths if l <= n_months_total]
+        if not valid_L:
+            valid_L = [n_months_total]
+        _raw_w = cfg.get("weights")
+        if _raw_w and len(_raw_w) == len(_lengths):
+            # Keep weights that correspond to valid_L entries
+            valid_w = np.array([_raw_w[i] for i, l in enumerate(_lengths)
+                                if l <= n_months_total], dtype=float)
+            valid_w /= valid_w.sum()
+        else:
+            valid_w = None
+        L = int(rng.choice(valid_L, p=valid_w))
+    else:
+        L = n_months_total  # no windowing — use full sequence
+
+    L_steps = L * P  # number of dekad timesteps in this window
+
+    if L < n_months_total:
+        # Per-pixel independent start month in [0, n_months_total - L]
+        max_start = n_months_total - L
+        start_m   = rng.integers(0, max_start + 1, size=B)  # (B,) month indices
+        start_d   = start_m * P                              # (B,) dekad indices
+
+        # Advanced indexing: row (B,1) × col (B, L_steps) → (B, L_steps[, 17])
+        rows   = np.arange(B)[:, None]           # (B, 1)
+        cols   = start_d[:, None] + np.arange(L_steps)[None, :]  # (B, L_steps)
+
+        x_np         = x_np[rows, cols]          # (B, L_steps, 17)
+        dw_np        = dw_np[np.arange(B)[:, None], cols]         # (B, L_steps)
+        band_mask_np = band_mask_np[rows, cols]  # (B, L_steps, 17)
+        months_np    = months_np[np.arange(B)[:, None], cols]     # (B, L_steps)
+        gee_x_np     = gee_x_np[rows, cols]      # (B, L_steps, 17)
+        gee_dw_np    = gee_dw_np[np.arange(B)[:, None], cols]    # (B, L_steps)
+        gee_bm_np    = gee_bm_np[rows, cols]     # (B, L_steps, 17)
+        gee_mo_np    = gee_mo_np[np.arange(B)[:, None], cols]    # (B, L_steps)
+
+        T = L_steps  # update working T to windowed length
 
     out = {
         "latlon":         batch["latlon"],
-        "months":         batch["months"],
-        # full sequence — used as teacher input + MAE reconstruction target
-        "full_x":         batch["x"],
-        "full_band_mask": batch["band_mask"],
-        "full_dw":        batch["dw"],
+        "months":         torch.from_numpy(months_np),
+        # full (windowed) SDP sequence — MAE reconstruction target
+        "full_x":         torch.from_numpy(x_np),
+        "full_band_mask": torch.from_numpy(band_mask_np),
+        "full_dw":        torch.from_numpy(dw_np.astype(np.int64)),
+        # windowed GEE side — passed to teacher in training loop
+        "gee_x":          torch.from_numpy(gee_x_np),
+        "gee_band_mask":  torch.from_numpy(gee_bm_np),
+        "gee_dw":         torch.from_numpy(gee_dw_np.astype(np.int64)),
+        "gee_months":     torch.from_numpy(gee_mo_np),
     }
 
     # ------------------------------------------------------------------
@@ -125,8 +206,10 @@ def make_two_view_batch(batch: dict, cfg: dict,
     # ------------------------------------------------------------------
     for view_name in ("a", "b"):
         # Step 1: randomly drop some optical/radar acquisitions
+        # + independent DW blanking (p_view_no_dw fraction of pixels)
         bm_v, dw_v = _drop_observations(
-            band_mask_np, dw_np, keep_opt, keep_rad, rng
+            band_mask_np, dw_np, keep_opt, keep_rad, rng,
+            p_view_no_dw=p_no_dw
         )
 
         # Step 2: compute which tokens are still observed after dropping
