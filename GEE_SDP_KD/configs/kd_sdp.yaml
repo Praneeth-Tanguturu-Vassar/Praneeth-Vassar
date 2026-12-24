@@ -118,7 +118,7 @@ training:
   num_workers:         8         # parallel data-loading workers (agri-cluster has many cores)
   max_sequence_length: 72        # max timesteps — matches teacher checkpoint (24 months × 3 dekads)
   warmup_frac:         0.05      # fraction of total steps for LR warmup
-  max_shards:          400       # max NPZ shard pairs to load; --max-shards CLI overrides this
+  max_shards:          1000      # max NPZ shard pairs to load; --max-shards CLI overrides this
 
 
 # -----------------------------------------------------------------------------

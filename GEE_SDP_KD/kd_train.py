@@ -756,6 +756,15 @@ if len(all_stems) == 0:
         f"  SDP: {P['sdp_data_dir']}\n  GEE: {GEE_DATA_DIR}"
     )
 
+# --- Per-district shard count ---
+_sdp_root = Path(P["sdp_data_dir"])
+_stem_set = set(all_stems)
+_district_counts: dict = {}
+for _p in sorted(_sdp_root.glob("*/sdp_shards/**/*.npz")):
+    if _p.stem in _stem_set:
+        _dist = _p.parts[len(_sdp_root.parts)]   # first wildcard = district name
+        _district_counts[_dist] = _district_counts.get(_dist, 0) + 1
+
 _split_rng = random.Random(SEED)
 _split_rng.shuffle(all_stems)
 n_train_shards = max(1, int(len(all_stems) * 0.70))
@@ -764,6 +773,9 @@ val_stems      = set(all_stems[n_train_shards:])
 
 print(f"  Max shards (config/CLI) : {max_shards_to_use}")
 print(f"  Matched shard pairs     : {len(all_stems)}")
+print(f"  Shards per district     :")
+for _dist, _cnt in sorted(_district_counts.items()):
+    print(f"    {_dist:<30s}: {_cnt:>4d} shards")
 print(f"  Train shards (70%)      : {len(train_stems)}")
 print(f"  Val   shards (30%)      : {len(val_stems)}")
 
