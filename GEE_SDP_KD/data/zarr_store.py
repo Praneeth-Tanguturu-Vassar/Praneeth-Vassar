@@ -82,53 +82,58 @@ def _process_pair(sdp_path: Path, gee_path: Path):
         print(f"  [zarr_store] WARN: missing 'x' key in {sdp_path.name} — skipping")
         return None
 
-    T_sdp, T_gee = z_sdp["x"].shape[1], z_gee["x"].shape[1]
-    if T_sdp != T_gee:
-        print(f"  [zarr_store] WARN: T mismatch {sdp_path.name}: "
-              f"SDP={T_sdp} GEE={T_gee} — skipping")
+    # NPZ files decompress lazily — wrap all data access to catch corrupted shards
+    try:
+        T_sdp, T_gee = z_sdp["x"].shape[1], z_gee["x"].shape[1]
+        if T_sdp != T_gee:
+            print(f"  [zarr_store] WARN: T mismatch {sdp_path.name}: "
+                  f"SDP={T_sdp} GEE={T_gee} — skipping")
+            return None
+
+        n_sdp = z_sdp["x"].shape[0]
+        pid = (z_gee["pid"].astype(np.int64) if "pid" in z_gee
+               else np.arange(z_gee["x"].shape[0]))
+        sort_idx    = np.argsort(pid)
+        sorted_pids = pid[sort_idx]
+
+        valid = (sorted_pids >= 0) & (sorted_pids < n_sdp)
+        sorted_pids = sorted_pids[valid]
+        sort_idx    = sort_idx[valid]
+        if len(sorted_pids) == 0:
+            return None
+
+        sdp_x_raw = z_sdp["x"][sorted_pids].astype(np.float32)
+        sdp_ll    = z_sdp["latlon"][sorted_pids].astype(np.float32)
+        sdp_mo    = z_sdp["months"].astype(np.float32)
+        if sdp_mo.ndim == 1:
+            sdp_mo = np.broadcast_to(sdp_mo, (n_sdp, T_sdp)).copy()
+        sdp_mo = sdp_mo[sorted_pids]
+
+        n_gee     = z_gee["x"].shape[0]
+        gee_x_raw = z_gee["x"][sort_idx].astype(np.float32)
+        gee_dw    = z_gee["dw"][sort_idx].astype(np.int64)
+        gee_mo    = z_gee["months"].astype(np.float32)
+        if gee_mo.ndim == 1:
+            gee_mo = np.broadcast_to(gee_mo, (n_gee, T_gee)).copy()
+        gee_mo = gee_mo[sort_idx]
+
+        sdp_dw = gee_dw.copy()          # override SDP dw=9 with real GEE DW labels
+        sdp_bm = (~np.isfinite(sdp_x_raw))
+        gee_bm = (~np.isfinite(gee_x_raw))
+        sdp_x  = np.nan_to_num(normalize(sdp_x_raw), nan=0.0).astype(np.float32)
+        gee_x  = np.nan_to_num(normalize(gee_x_raw), nan=0.0).astype(np.float32)
+
+        return {
+            "sdp_x": sdp_x, "sdp_dw": sdp_dw,
+            "sdp_months": sdp_mo, "sdp_band_mask": sdp_bm,
+            "gee_x": gee_x, "gee_dw": gee_dw,
+            "gee_months": gee_mo, "gee_band_mask": gee_bm,
+            "latlon": sdp_ll,
+            "T": T_sdp, "M": sdp_x.shape[0],
+        }
+    except Exception as e:
+        print(f"  [zarr_store] WARN: corrupted shard {sdp_path.name} — skipping ({e})")
         return None
-
-    n_sdp = z_sdp["x"].shape[0]
-    pid = (z_gee["pid"].astype(np.int64) if "pid" in z_gee
-           else np.arange(z_gee["x"].shape[0]))
-    sort_idx    = np.argsort(pid)
-    sorted_pids = pid[sort_idx]
-
-    valid = (sorted_pids >= 0) & (sorted_pids < n_sdp)
-    sorted_pids = sorted_pids[valid]
-    sort_idx    = sort_idx[valid]
-    if len(sorted_pids) == 0:
-        return None
-
-    sdp_x_raw = z_sdp["x"][sorted_pids].astype(np.float32)
-    sdp_ll    = z_sdp["latlon"][sorted_pids].astype(np.float32)
-    sdp_mo    = z_sdp["months"].astype(np.float32)
-    if sdp_mo.ndim == 1:
-        sdp_mo = np.broadcast_to(sdp_mo, (n_sdp, T_sdp)).copy()
-    sdp_mo = sdp_mo[sorted_pids]
-
-    n_gee     = z_gee["x"].shape[0]
-    gee_x_raw = z_gee["x"][sort_idx].astype(np.float32)
-    gee_dw    = z_gee["dw"][sort_idx].astype(np.int64)
-    gee_mo    = z_gee["months"].astype(np.float32)
-    if gee_mo.ndim == 1:
-        gee_mo = np.broadcast_to(gee_mo, (n_gee, T_gee)).copy()
-    gee_mo = gee_mo[sort_idx]
-
-    sdp_dw = gee_dw.copy()          # override SDP dw=9 with real GEE DW labels
-    sdp_bm = (~np.isfinite(sdp_x_raw))
-    gee_bm = (~np.isfinite(gee_x_raw))
-    sdp_x  = np.nan_to_num(normalize(sdp_x_raw), nan=0.0).astype(np.float32)
-    gee_x  = np.nan_to_num(normalize(gee_x_raw), nan=0.0).astype(np.float32)
-
-    return {
-        "sdp_x": sdp_x, "sdp_dw": sdp_dw,
-        "sdp_months": sdp_mo, "sdp_band_mask": sdp_bm,
-        "gee_x": gee_x, "gee_dw": gee_dw,
-        "gee_months": gee_mo, "gee_band_mask": gee_bm,
-        "latlon": sdp_ll,
-        "T": T_sdp, "M": sdp_x.shape[0],
-    }
 
 
 # ---------------------------------------------------------------------------
