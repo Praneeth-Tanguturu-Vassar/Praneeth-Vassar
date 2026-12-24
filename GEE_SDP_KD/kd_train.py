@@ -216,8 +216,10 @@ def evaluate_frozen_probe(
       2. Effective rank + η² on both splits
       3. Ridge NDVI regression:   val_r2_ndvi   (band 16, mean over valid timesteps)
 
-    Model-selection score (Rajesh's formula, ndvi replaces crop labels we don't have):
-        score = val_bacc + val_r2_ndvi − health_pen
+    Model-selection score (computed here as old formula, overridden in main loop):
+        score (probe internal) = val_bacc + val_r2_ndvi − health_pen   ← old formula
+        score (logged/saved)   = val_cos + val_r2_ndvi − max(0, overfit_gap−0.15)×0.5
+        The main loop overwrites probe["score"] with the new formula after calling this.
     Health check:   val_eff_rank < 0.70 × teacher_base_eff_rank  → penalty = 1.0
 
     Sets student to eval() and restores student.backbone.train() on return.
@@ -1244,8 +1246,9 @@ for epoch in range(start_epoch, TR["epochs"]):
         # projector and curve_head also need train() after any eval path)
         projector.train(); curve_head.train()
 
-        _overfit_pen   = max(0.0, (probe.get("overfit_gap") or 0.0) - 0.15) * 0.5
+        _overfit_pen    = max(0.0, (probe.get("overfit_gap") or 0.0) - 0.15) * 0.5
         _new_ckpt_score = val_cos + (probe.get("val_r2_ndvi") or 0.0) - _overfit_pen
+        probe["score"]  = round(_new_ckpt_score, 4)   # override old val_bacc+val_r2_ndvi formula
         is_best = _new_ckpt_score > best_checkpoint_score
         if is_best:
             best_checkpoint_score = _new_ckpt_score
