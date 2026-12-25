@@ -28,7 +28,7 @@ paths:
   # subsequent startups take ~2 s to verify the store is up to date).
   # Leave blank ("") to skip Zarr and fall back to loading NPZ shards directly.
   # Requires: pip install zarr numcodecs
-  zarr_path: "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/outputV4/training.zarr"
+  zarr_path: ""   # blank = skip Zarr, load all NPZ shards into RAM (faster, no disk pressure)
 
 
 # -----------------------------------------------------------------------------

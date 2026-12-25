@@ -178,83 +178,89 @@ class PairedPixelDataset(Dataset):
                     print(f"  — missing 'x' key, skipping")
                 continue
 
-            # --- GEE: sort rows by pid to restore original SDP ordering ---
-            pid_gee = z_gee["pid"].astype(np.int64) if "pid" in z_gee else np.arange(z_gee["x"].shape[0])
-            sort_idx = np.argsort(pid_gee)
-            sorted_pids = pid_gee[sort_idx]
+            # NPZ decompresses lazily — wrap all data access to catch corrupted shards
+            try:
+                # --- GEE: sort rows by pid to restore original SDP ordering ---
+                pid_gee = z_gee["pid"].astype(np.int64) if "pid" in z_gee else np.arange(z_gee["x"].shape[0])
+                sort_idx = np.argsort(pid_gee)
+                sorted_pids = pid_gee[sort_idx]
 
-            n_sdp = z_sdp["x"].shape[0]
-            n_gee = len(sorted_pids)
-            T_sdp = z_sdp["x"].shape[1]
-            T_gee = z_gee["x"].shape[1]
+                n_sdp = z_sdp["x"].shape[0]
+                n_gee = len(sorted_pids)
+                T_sdp = z_sdp["x"].shape[1]
+                T_gee = z_gee["x"].shape[1]
 
-            # Warn on T mismatch (GEE and SDP should have same number of timesteps)
-            if T_sdp != T_gee:
-                print(f"  [WARN] T mismatch in {sdp_path.name}: "
-                      f"SDP T={T_sdp} vs GEE T={T_gee} — skipping")
+                # Warn on T mismatch (GEE and SDP should have same number of timesteps)
+                if T_sdp != T_gee:
+                    print(f"  [WARN] T mismatch in {sdp_path.name}: "
+                          f"SDP T={T_sdp} vs GEE T={T_gee} — skipping")
+                    continue
+
+                if T_ref is None:
+                    T_ref = T_sdp
+                elif T_sdp != T_ref:
+                    print(f"  [WARN] T mismatch across shards in {sdp_path.name}: "
+                          f"expected {T_ref}, got {T_sdp} — skipping")
+                    continue
+
+                # --- Inner join: keep only pixels present in both shards ---
+                # sorted_pids are row indices into the SDP shard (0-based)
+                # All valid pids must be in [0, n_sdp)
+                valid_pids_mask = (sorted_pids >= 0) & (sorted_pids < n_sdp)
+                if not valid_pids_mask.all():
+                    sorted_pids = sorted_pids[valid_pids_mask]
+                    sort_idx    = sort_idx[valid_pids_mask]
+
+                if len(sorted_pids) < n_sdp and verbose:
+                    print(f"  [WARN] {sdp_path.name}: GEE has {len(sorted_pids)}/{n_sdp} pixels "
+                          f"— using intersection only")
+
+                if len(sorted_pids) == 0:
+                    if verbose:
+                        print(f"  — 0 paired pixels, skipping")
+                    continue
+
+                # SDP rows selected by pid
+                sdp_x_raw = z_sdp["x"][sorted_pids].astype(np.float32)   # (M, T, 17)
+                sdp_dw    = z_sdp["dw"][sorted_pids].astype(np.int64)     # (M, T)
+                sdp_ll    = z_sdp["latlon"][sorted_pids].astype(np.float32)  # (M, 2)
+
+                sdp_mo = z_sdp["months"].astype(np.float32)
+                if sdp_mo.ndim == 1:
+                    sdp_mo = np.broadcast_to(sdp_mo, (n_sdp, T_ref)).copy()
+                sdp_mo = sdp_mo[sorted_pids]
+
+                # GEE rows in sorted order
+                gee_x_raw = z_gee["x"][sort_idx].astype(np.float32)      # (M, T, 17)
+                gee_dw    = z_gee["dw"][sort_idx].astype(np.int64)        # (M, T)
+
+                gee_mo = z_gee["months"].astype(np.float32)
+                if gee_mo.ndim == 1:
+                    gee_mo = np.broadcast_to(gee_mo, (n_gee, T_ref)).copy()
+                gee_mo = gee_mo[sort_idx]
+
+                # --- Override SDP DW with GEE values ---
+                # Bands 12-13 (ERA5): SDP shards now fetch from Open-Meteo API directly
+                #   (skip_era5_srtm=false in config). No GEE override needed.
+                # Bands 14-15 (SRTM): SDP shards now fetch from AWS Terrarium directly.
+                #   Slight slope difference vs GEE ee.Terrain.slope() is an expected
+                #   domain gap the KD learns to bridge.
+                # DW: SDP always stores 9 (missing) — no open-source real-time DW exists.
+                #   Override with GEE's real Dynamic World labels for training signal.
+                # NDVI (band 16) stays from SDP — derived from SDP's own S2 bands.
+                sdp_dw = gee_dw.copy()
+
+                # --- Band masks (1 = missing) BEFORE normalization ---
+                sdp_bm = (~np.isfinite(sdp_x_raw)).astype(np.float32)   # (M, T, 17)
+                gee_bm = (~np.isfinite(gee_x_raw)).astype(np.float32)
+
+                # --- Normalize both sides ---
+                sdp_x = np.nan_to_num(normalize(sdp_x_raw), nan=0.0).astype(np.float32)
+                gee_x = np.nan_to_num(normalize(gee_x_raw), nan=0.0).astype(np.float32)
+
+            except Exception as e:
+                print(f"  [WARN] Corrupted shard {sdp_path.name} — skipping ({e})")
                 continue
-
-            if T_ref is None:
-                T_ref = T_sdp
-            elif T_sdp != T_ref:
-                print(f"  [WARN] T mismatch across shards in {sdp_path.name}: "
-                      f"expected {T_ref}, got {T_sdp} — skipping")
-                continue
-
-            # --- Inner join: keep only pixels present in both shards ---
-            # sorted_pids are row indices into the SDP shard (0-based)
-            # All valid pids must be in [0, n_sdp)
-            valid_pids_mask = (sorted_pids >= 0) & (sorted_pids < n_sdp)
-            if not valid_pids_mask.all():
-                sorted_pids = sorted_pids[valid_pids_mask]
-                sort_idx    = sort_idx[valid_pids_mask]
-
-            if len(sorted_pids) < n_sdp and verbose:
-                print(f"  [WARN] {sdp_path.name}: GEE has {len(sorted_pids)}/{n_sdp} pixels "
-                      f"— using intersection only")
-
-            if len(sorted_pids) == 0:
-                if verbose:
-                    print(f"  — 0 paired pixels, skipping")
-                continue
-
-            # SDP rows selected by pid
-            sdp_x_raw = z_sdp["x"][sorted_pids].astype(np.float32)   # (M, T, 17)
-            sdp_dw    = z_sdp["dw"][sorted_pids].astype(np.int64)     # (M, T)
-            sdp_ll    = z_sdp["latlon"][sorted_pids].astype(np.float32)  # (M, 2)
-
-            sdp_mo = z_sdp["months"].astype(np.float32)
-            if sdp_mo.ndim == 1:
-                sdp_mo = np.broadcast_to(sdp_mo, (n_sdp, T_ref)).copy()
-            sdp_mo = sdp_mo[sorted_pids]
-
-            # GEE rows in sorted order
-            gee_x_raw = z_gee["x"][sort_idx].astype(np.float32)      # (M, T, 17)
-            gee_dw    = z_gee["dw"][sort_idx].astype(np.int64)        # (M, T)
-
-            gee_mo = z_gee["months"].astype(np.float32)
-            if gee_mo.ndim == 1:
-                gee_mo = np.broadcast_to(gee_mo, (n_gee, T_ref)).copy()
-            gee_mo = gee_mo[sort_idx]
-
-            # --- Override SDP DW with GEE values ---
-            # Bands 12-13 (ERA5): SDP shards now fetch from Open-Meteo API directly
-            #   (skip_era5_srtm=false in config). No GEE override needed.
-            # Bands 14-15 (SRTM): SDP shards now fetch from AWS Terrarium directly.
-            #   Slight slope difference vs GEE ee.Terrain.slope() is an expected
-            #   domain gap the KD learns to bridge.
-            # DW: SDP always stores 9 (missing) — no open-source real-time DW exists.
-            #   Override with GEE's real Dynamic World labels for training signal.
-            # NDVI (band 16) stays from SDP — derived from SDP's own S2 bands.
-            sdp_dw = gee_dw.copy()
-
-            # --- Band masks (1 = missing) BEFORE normalization ---
-            sdp_bm = (~np.isfinite(sdp_x_raw)).astype(np.float32)   # (M, T, 17)
-            gee_bm = (~np.isfinite(gee_x_raw)).astype(np.float32)
-
-            # --- Normalize both sides ---
-            sdp_x = np.nan_to_num(normalize(sdp_x_raw), nan=0.0).astype(np.float32)
-            gee_x = np.nan_to_num(normalize(gee_x_raw), nan=0.0).astype(np.float32)
 
             M = sdp_x.shape[0]
             sdp_xs.append(sdp_x)
