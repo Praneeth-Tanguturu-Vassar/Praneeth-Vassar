@@ -318,7 +318,8 @@ class ZarrPairedDataset(Dataset):
 
     def __init__(self, zarr_path: str,
                  stems: Optional[List[str]] = None,
-                 verbose: bool = True):
+                 verbose: bool = True,
+                 disable_era5: bool = False):
         if not _ZARR_OK:
             raise ImportError("zarr is required: pip install zarr numcodecs")
 
@@ -355,24 +356,41 @@ class ZarrPairedDataset(Dataset):
         self.N    = len(self._pix)
 
         # Open read-only — zarr.open on a DirectoryStore is safe for concurrent reads
-        self.z = zarr.open(str(self._path), mode="r")
+        self.z            = zarr.open(str(self._path), mode="r")
+        self.disable_era5 = disable_era5
 
         if verbose:
             print(f"  [ZarrPairedDataset] {self.N:,} pixels from "
                   f"{len(stems)} shards  (T={self.T})")
+            print(f"  [ZarrPairedDataset] ERA5 disabled : {disable_era5}  "
+                  f"(bands 12-13 forced to missing on student+teacher)")
 
     def __len__(self) -> int:
         return self.N
 
     def __getitem__(self, idx: int) -> dict:
         i = int(self._pix[idx])
+
+        sdp_x  = self.z["sdp_x"][i].astype(np.float32)
+        sdp_bm = self.z["sdp_band_mask"][i].astype(np.float32)
+        gee_x  = self.z["gee_x"][i].astype(np.float32)
+        gee_bm = self.z["gee_band_mask"][i].astype(np.float32)
+
+        # ERA5 masking — applied at item load time so the zarr store stays unchanged.
+        # Mirrors the same masking in PairedPixelDataset (paired_store.py).
+        if self.disable_era5:
+            sdp_bm[:, 12:14] = 1.0
+            sdp_x[:, 12:14]  = 0.0
+            gee_bm[:, 12:14] = 1.0
+            gee_x[:, 12:14]  = 0.0
+
         return {
-            "x":             torch.from_numpy(self.z["sdp_x"][i].astype(np.float32)),
+            "x":             torch.from_numpy(sdp_x),
             "dw":            torch.from_numpy(self.z["sdp_dw"][i].astype(np.int64)),
-            "band_mask":     torch.from_numpy(self.z["sdp_band_mask"][i].astype(np.float32)),
-            "gee_x":         torch.from_numpy(self.z["gee_x"][i].astype(np.float32)),
+            "band_mask":     torch.from_numpy(sdp_bm),
+            "gee_x":         torch.from_numpy(gee_x),
             "gee_dw":        torch.from_numpy(self.z["gee_dw"][i].astype(np.int64)),
-            "gee_band_mask": torch.from_numpy(self.z["gee_band_mask"][i].astype(np.float32)),
+            "gee_band_mask": torch.from_numpy(gee_bm),
             "latlon":        torch.from_numpy(self.z["latlon"][i].astype(np.float32)),
             "months":        torch.from_numpy(self.z["sdp_months"][i].astype(np.float32)),
             "gee_months":    torch.from_numpy(self.z["gee_months"][i].astype(np.float32)),

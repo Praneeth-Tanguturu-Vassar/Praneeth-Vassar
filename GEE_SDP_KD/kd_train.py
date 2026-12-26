@@ -801,10 +801,13 @@ if _use_zarr:
 
 if _use_zarr:
     _nw = TR.get("num_workers", 4)
+    _disable_era5 = TR.get("disable_era5", False)
     print(f"\n  Building TRAIN ZarrPairedDataset ({len(train_stems)} shards) ...")
-    train_dataset = ZarrPairedDataset(_zarr_path_str, stems=list(train_stems), verbose=True)
+    train_dataset = ZarrPairedDataset(_zarr_path_str, stems=list(train_stems), verbose=True,
+                                      disable_era5=_disable_era5)
     print(f"  Building VAL   ZarrPairedDataset ({len(val_stems)} shards) ...")
-    val_dataset   = ZarrPairedDataset(_zarr_path_str, stems=list(val_stems),   verbose=False)
+    val_dataset   = ZarrPairedDataset(_zarr_path_str, stems=list(val_stems),   verbose=False,
+                                      disable_era5=_disable_era5)
     print(f"  DataLoader num_workers : {_nw}  (Zarr DirectoryStore is concurrent-read safe)")
 else:
     _nw = TR.get("num_workers", 0)
@@ -816,14 +819,17 @@ else:
         print(f"\n  zarr not installed — using PairedPixelDataset (NPZ).")
         print(f"  TIP: pip install zarr numcodecs")
     print(f"\n  Loading TRAIN PairedPixelDataset ({len(train_stems)} shards) ...")
+    _disable_era5 = TR.get("disable_era5", False)
     train_dataset = PairedPixelDataset(
         sdp_dir=P["sdp_data_dir"], gee_dir=GEE_DATA_DIR,
         include_stems=train_stems, verbose=True,
+        disable_era5=_disable_era5,
     )
     print(f"  Loading VAL   PairedPixelDataset ({len(val_stems)} shards) ...")
     val_dataset = PairedPixelDataset(
         sdp_dir=P["sdp_data_dir"], gee_dir=GEE_DATA_DIR,
         include_stems=val_stems, verbose=True,
+        disable_era5=_disable_era5,
     )
 
 _bs = TR["batch_size"]

@@ -21,14 +21,16 @@ paths:
   sdp_data_dir: "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/outputV3/npz_shards"
 
   # Where training outputs (checkpoints, logs) are saved.
-  run_dir: "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/outputV4/runs/kd_ap_v1"
+  run_dir: "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/outputV4_disable_era5/runs/kd_ap_v1"
 
   # Zarr training store — compiled once from NPZ shards, then reused every run.
   # kd_train.py auto-compiles any new shards on startup (~1 min for 300 shards;
   # subsequent startups take ~2 s to verify the store is up to date).
   # Leave blank ("") to skip Zarr and fall back to loading NPZ shards directly.
   # Requires: pip install zarr numcodecs
-  zarr_path: ""   # blank = skip Zarr, load all NPZ shards into RAM (faster, no disk pressure)
+  zarr_path: "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/outputV4/training.zarr"
+  # Pre-compiled zarr store from outputV4. Startup ~2s (no recompilation needed).
+  # ERA5 masking (disable_era5: true) is applied per-item in ZarrPairedDataset.__getitem__.
 
 
 # -----------------------------------------------------------------------------
@@ -111,10 +113,12 @@ sdp:
 # -----------------------------------------------------------------------------
 training:
   seed:                42        # random seed (for reproducibility)
-  device:              "cuda:0"  # force GPU 0 (~8.5 GiB free after tritonserver)
+  device:              "cuda:0"  # whichever A4000 is free (~14 GiB usable after clearing other processes)
+  disable_era5:        true      # mask ERA5 bands 12-13 to missing on BOTH student+teacher at load time
+                                 # set false to re-enable ERA5 (no shard changes needed)
   epochs:              500       # extended: 5× Rajesh; noise fires at ep50 (10%)
   early_stop_patience: 45       # must be > check_epoch(28) so training survives noise injection and recovery
-  batch_size:          192       # 128→192: uses ~4 GiB more → ~10 GiB activations + ~1.5 GiB fixed ≈ 11.5 GiB total
+  batch_size:          256       # 192→256: ~12.5 GiB activations + ~1.5 GiB fixed ≈ 14 GiB total (A4000 16 GB)
   num_workers:         8         # parallel data-loading workers (agri-cluster has many cores)
   max_sequence_length: 72        # max timesteps — matches teacher checkpoint (24 months × 3 dekads)
   warmup_frac:         0.05      # fraction of total steps for LR warmup

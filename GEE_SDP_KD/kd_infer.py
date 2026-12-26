@@ -69,6 +69,9 @@ ap.add_argument("--batch-size",     type=int, default=512)
 ap.add_argument("--device",         default="auto")
 ap.add_argument("--normalize-emb",  action="store_true",
                 help="L2-normalize output embeddings (cosine similarity ready)")
+ap.add_argument("--disable-era5",   action="store_true",
+                help="Mask ERA5 bands 12-13 to missing before inference "
+                     "(must match training setting)")
 args = ap.parse_args()
 
 if args.npz_dir is None and args.tiles_dir is None:
@@ -83,6 +86,7 @@ print(f"  Input (Tiles dir) : {args.tiles_dir}")
 print(f"  Output dir        : {args.out_dir}")
 print(f"  Batch size        : {args.batch_size}")
 print(f"  Normalize emb     : {args.normalize_emb}")
+print(f"  Disable ERA5      : {args.disable_era5}")
 print("SECTION 2: ✓ Arguments parsed\n")
 
 
@@ -206,6 +210,11 @@ if args.npz_dir is not None:
         band_mask = (~np.isfinite(x_raw)).astype(np.float32)
         x_norm    = normalize(x_raw)
         x_norm    = np.nan_to_num(x_norm, nan=0.0).astype(np.float32)
+
+        # ERA5 masking — must match training setting (disable_era5 in kd_sdp.yaml)
+        if args.disable_era5:
+            band_mask[:, :, 12:14] = 1.0
+            x_norm[:, :, 12:14]    = 0.0
 
         print(f"  Shape: {x_raw.shape}  ({x_raw.shape[0]:,} pixels, T={x_raw.shape[1]})")
         t0  = time.time()
