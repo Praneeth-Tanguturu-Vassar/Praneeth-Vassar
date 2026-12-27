@@ -268,6 +268,12 @@ def main(argv=None):
         print("ERROR: 'folder_paths' list is empty in config", file=sys.stderr)
         sys.exit(1)
 
+    # ---- skip disabled entries ("enabled": false) ----
+    folder_paths = [j for j in folder_paths if j.get("enabled", True)]
+    if not folder_paths:
+        print("ERROR: all entries in 'folder_paths' have \"enabled\": false", file=sys.stderr)
+        sys.exit(1)
+
     # ---- optional single-district filter ----
     if args.district:
         folder_paths = [j for j in folder_paths

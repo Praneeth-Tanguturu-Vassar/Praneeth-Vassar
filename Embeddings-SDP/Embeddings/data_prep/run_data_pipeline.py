@@ -46,8 +46,11 @@ from data_prep.s1_reader import scan_s1_dir
 from data_prep.s2_reader import scan_s2_dir
 
 # Default modality on/off switches
+# ERA5=False: no Open-Meteo API fetch; era5=None passed to build_tile_stack →
+# ERA5 bands 12-13 decoded as NaN → band_mask=1 → encoder ignores ERA5.
+# Must match training: training.disable_era5=true in kd_sdp.yaml.
 _DEFAULT_ACTIVE: Dict[str, bool] = dict(
-    S1=True, S2=True, ERA5=True, SRTM=True, DYNAMIC_WORLD=False
+    S1=True, S2=True, ERA5=False, SRTM=True, DYNAMIC_WORLD=False
 )
 
 

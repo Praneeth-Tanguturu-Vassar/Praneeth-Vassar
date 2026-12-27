@@ -361,13 +361,15 @@ def auto_batch(T, budget_bytes=1.0e9):
 
 
 class Embedder:
-    def __init__(self, weights, slots, device, budget_bytes=1.0e9, chunk_px=65536):
+    def __init__(self, weights, slots, device, budget_bytes=1.0e9, chunk_px=65536,
+                 disable_era5: bool = False):
         self.T, self.device, self.weights = len(slots), device, weights
         self.enc = weights if isinstance(weights, nn.Module) else load_encoder(weights, device, self.T)
         self._cpu = None
         self.dec = TileDecoder(slots)
         self.batch = auto_batch(self.T, budget_bytes)
         self.chunk_px = chunk_px
+        self.disable_era5 = disable_era5  # mask bands 12-13 (ERA5_P, ERA5_T) to missing at encode time
 
     @torch.inference_mode()
     def _run(self, enc, dev, xn, mask, dw, ll, mo, batch):
@@ -390,6 +392,11 @@ class Embedder:
             xn = ((x - BAND_MEAN) / BAND_STD).astype(np.float32)
             mask = np.isnan(xn).astype(np.float32)
             xn = np.nan_to_num(xn, nan=0.0)
+            # ERA5 masking — applied at encode time; NPZ/int16 data is never modified.
+            # Mirrors training (disable_era5=true in kd_sdp.yaml).
+            if self.disable_era5:
+                mask[:, :, 12:14] = 1.0
+                xn[:, :, 12:14]   = 0.0
             ll = ll_all[i:j]
             e = self._run(self.enc, self.device, xn, mask, dw, ll, mo, self.batch)
             bad = ~np.isfinite(e).all(1)

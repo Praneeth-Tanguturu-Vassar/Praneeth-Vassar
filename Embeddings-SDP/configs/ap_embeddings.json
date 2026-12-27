@@ -1,13 +1,13 @@
 {
     "_comment": "AP multi-district embeddings generation config.",
     "_usage":   "python Embeddings/run_embeddings_pipeline.py configs/ap_embeddings.json",
-    "_note":    "Set enabled:false in configs/districts.json (documentation only here). To skip a district, comment out or remove its entry from folder_paths. shp_value must match shapefile district_n column.",
+    "_note":    "Set enabled:false to skip a district temporarily without removing it. shp_value must match shapefile district_n column.",
 
-    "parallel_jobs":       2,
+    "parallel_jobs":       1,
     "job_timeout_seconds": 21600,
 
     "base_config": {
-        "weights_path":        "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/weights/sdp_best.pt",
+        "weights_path":        "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/outputV4_disable_era5/runs/kd_ap_v1/checkpoints/sdp_epoch_0044.pt",
         "cache_dir":           "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/shared_cache",
         "tile_px":             512,
         "tile_overlap_px":     64,
@@ -23,7 +23,7 @@
         "active": {
             "S1":            true,
             "S2":            true,
-            "ERA5":          true,
+            "ERA5":          false,
             "SRTM":          true,
             "DYNAMIC_WORLD": false
         }
@@ -31,73 +31,83 @@
 
     "folder_paths": [
         {
+            "enabled":    true,
             "name":       "Nandyal",
             "s1_root":    "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/SENTINEL1",
             "s2_root":    "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/Sentinel2",
-            "output_dir": "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/output",
+            "output_dir": "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/outputV4_disable_era5/embeddings_generation/Nandyal",
             "shp_value":  "Nandyal"
         },
         {
+            "enabled":    false,
             "name":       "Tirupati",
             "s1_root":    "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Tirupati/SENTINEL1",
             "s2_root":    "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Tirupati/Sentinel2",
-            "output_dir": "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Tirupati/output",
+            "output_dir": "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/outputV4_disable_era5/embeddings_generation/Tirupati",
             "shp_value":  "Tirupati"
         },
         {
+            "enabled":    false,
             "name":       "Ananthapuramu",
             "s1_root":    "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Ananthapuramu/SENTINEL1",
             "s2_root":    "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Ananthapuramu/Sentinel2",
-            "output_dir": "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Ananthapuramu/output",
+            "output_dir": "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/outputV4_disable_era5/embeddings_generation/Ananthapuramu",
             "shp_value":  "Ananthapuramu"
         },
         {
+            "enabled":    false,
             "name":       "Prakasam",
             "s1_root":    "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Prakasam/SENTINEL1",
             "s2_root":    "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Prakasam/Sentinel2",
-            "output_dir": "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Prakasam/output",
+            "output_dir": "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/outputV4_disable_era5/embeddings_generation/Prakasam",
             "shp_value":  "Prakasam"
         },
         {
+            "enabled":    false,
             "name":       "West_Godavari",
             "s1_root":    "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/West_Godavari/SENTINEL1",
             "s2_root":    "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/West_Godavari/Sentinel2",
-            "output_dir": "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/West_Godavari/output",
+            "output_dir": "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/outputV4_disable_era5/embeddings_generation/West_Godavari",
             "shp_value":  "West Godavari"
         },
         {
+            "enabled":    false,
             "name":       "Y_S_R_",
             "s1_root":    "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Y_S_R_/SENTINEL1",
             "s2_root":    "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Y_S_R_/Sentinel2",
-            "output_dir": "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Y_S_R_/output",
+            "output_dir": "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/outputV4_disable_era5/embeddings_generation/Y_S_R_",
             "shp_value":  "Y.S.R."
         },
         {
+            "enabled":    false,
             "name":       "Sri_Potti_Sriramulu_Nellore",
             "s1_root":    "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Sri_Potti_Sriramulu_Nellore/SENTINEL1",
             "s2_root":    "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Sri_Potti_Sriramulu_Nellore/Sentinel2",
-            "output_dir": "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Sri_Potti_Sriramulu_Nellore/output",
+            "output_dir": "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/outputV4_disable_era5/embeddings_generation/Sri_Potti_Sriramulu_Nellore",
             "shp_value":  "Sri Potti Sriramulu Nellore"
         },
         {
+            "enabled":    false,
             "name":       "Sri_Sathya_Sai",
             "s1_root":    "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Sri_Sathya_Sai/SENTINEL1",
             "s2_root":    "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Sri_Sathya_Sai/Sentinel2",
-            "output_dir": "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Sri_Sathya_Sai/output",
+            "output_dir": "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/outputV4_disable_era5/embeddings_generation/Sri_Sathya_Sai",
             "shp_value":  "Sri Sathya Sai"
         },
         {
+            "enabled":    false,
             "name":       "Alluri_Sitharama_Raju",
             "s1_root":    "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Alluri_Sitharama_Raju/SENTINEL1",
             "s2_root":    "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Alluri_Sitharama_Raju/Sentinel2",
-            "output_dir": "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Alluri_Sitharama_Raju/output",
+            "output_dir": "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/outputV4_disable_era5/embeddings_generation/Alluri_Sitharama_Raju",
             "shp_value":  "Alluri Sitharama Raju"
         },
         {
+            "enabled":    false,
             "name":       "Polavaram",
             "s1_root":    "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Polavaram/SENTINEL1",
             "s2_root":    "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Polavaram/Sentinel2",
-            "output_dir": "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Polavaram/output",
+            "output_dir": "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/outputV4_disable_era5/embeddings_generation/Polavaram",
             "shp_value":  "Polavaram"
         }
     ]
