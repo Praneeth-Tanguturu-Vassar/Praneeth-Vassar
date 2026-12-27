@@ -362,7 +362,7 @@ def auto_batch(T, budget_bytes=1.0e9):
 
 class Embedder:
     def __init__(self, weights, slots, device, budget_bytes=1.0e9, chunk_px=65536,
-                 disable_era5: bool = False):
+                 disable_era5: bool = False, disable_s2: bool = False):
         self.T, self.device, self.weights = len(slots), device, weights
         self.enc = weights if isinstance(weights, nn.Module) else load_encoder(weights, device, self.T)
         self._cpu = None
@@ -370,6 +370,7 @@ class Embedder:
         self.batch = auto_batch(self.T, budget_bytes)
         self.chunk_px = chunk_px
         self.disable_era5 = disable_era5  # mask bands 12-13 (ERA5_P, ERA5_T) to missing at encode time
+        self.disable_s2   = disable_s2    # mask bands 2-11 (S2) + 16 (NDVI) to missing at encode time
 
     @torch.inference_mode()
     def _run(self, enc, dev, xn, mask, dw, ll, mo, batch):
@@ -397,6 +398,13 @@ class Embedder:
             if self.disable_era5:
                 mask[:, :, 12:14] = 1.0
                 xn[:, :, 12:14]   = 0.0
+            # S2 masking — diagnostic: mask all S2 bands (2-11) + NDVI (16, derived from S2).
+            # Use to check whether S2 scene boundaries are the source of tile-seam artifacts.
+            if self.disable_s2:
+                mask[:, :, 2:12] = 1.0
+                xn[:, :, 2:12]   = 0.0
+                mask[:, :, 16]   = 1.0
+                xn[:, :, 16]     = 0.0
             ll = ll_all[i:j]
             e = self._run(self.enc, self.device, xn, mask, dw, ll, mo, self.batch)
             bad = ~np.isfinite(e).all(1)

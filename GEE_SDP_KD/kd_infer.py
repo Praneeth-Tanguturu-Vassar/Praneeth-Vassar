@@ -72,6 +72,9 @@ ap.add_argument("--normalize-emb",  action="store_true",
 ap.add_argument("--disable-era5",   action="store_true",
                 help="Mask ERA5 bands 12-13 to missing before inference "
                      "(must match training setting)")
+ap.add_argument("--disable-s2",     action="store_true",
+                help="Mask S2 bands 2-11 + NDVI 16 to missing before inference "
+                     "(must match training setting)")
 args = ap.parse_args()
 
 if args.npz_dir is None and args.tiles_dir is None:
@@ -87,6 +90,7 @@ print(f"  Output dir        : {args.out_dir}")
 print(f"  Batch size        : {args.batch_size}")
 print(f"  Normalize emb     : {args.normalize_emb}")
 print(f"  Disable ERA5      : {args.disable_era5}")
+print(f"  Disable S2        : {args.disable_s2}")
 print("SECTION 2: ✓ Arguments parsed\n")
 
 
@@ -215,6 +219,13 @@ if args.npz_dir is not None:
         if args.disable_era5:
             band_mask[:, :, 12:14] = 1.0
             x_norm[:, :, 12:14]    = 0.0
+
+        # S2 masking — must match training setting (disable_s2 in kd_sdp.yaml)
+        if args.disable_s2:
+            band_mask[:, :, 2:12] = 1.0
+            x_norm[:, :, 2:12]    = 0.0
+            band_mask[:, :, 16]   = 1.0
+            x_norm[:, :, 16]      = 0.0
 
         print(f"  Shape: {x_raw.shape}  ({x_raw.shape[0]:,} pixels, T={x_raw.shape[1]})")
         t0  = time.time()

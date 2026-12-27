@@ -322,10 +322,11 @@ def generate_embeddings(encoder, device, config: dict, sources: dict) -> Path:
         except ImportError:
             print("[Embedding] earthengine-api not installed — DW disabled")
 
-    # Embedder — disable_era5 mirrors active["ERA5"]=False set in run_data_pipeline.py.
-    # NPZ/int16 data keeps all 17 bands; bands 12-13 are masked to missing at encode time.
+    # Embedder — disable_era5/disable_s2 mirror active flags set in run_data_pipeline.py.
+    # NPZ/int16 data keeps all 17 bands; bands are masked to missing at encode time only.
     embedder = Embedder(encoder, slots, device, budget_bytes=budget_gb * 1e9,
-                        disable_era5=not active.get("ERA5", True))
+                        disable_era5=not active.get("ERA5", True),
+                        disable_s2=not active.get("S2", True))
     tags = dict(
         code         = CODE_VERSION,
         period_start = slots[0]["start"],

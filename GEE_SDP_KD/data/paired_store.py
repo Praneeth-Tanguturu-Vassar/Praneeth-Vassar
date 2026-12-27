@@ -105,13 +105,14 @@ class PairedPixelDataset(Dataset):
     def __init__(self, sdp_dir: str, gee_dir: str,
                  max_shards: Optional[int] = None, verbose: bool = True,
                  include_stems: Optional[Set[str]] = None,
-                 disable_era5: bool = False):
+                 disable_era5: bool = False, disable_s2: bool = False):
         print(f"\n{'='*60}")
         print(f"[PairedPixelDataset] INITIALIZING PAIRED DATA STORE")
         print(f"{'='*60}")
         print(f"  SDP dir : {sdp_dir}")
         print(f"  GEE dir : {gee_dir}")
         print(f"  ERA5 disabled : {disable_era5}  (bands 12-13 forced to missing on student+teacher)")
+        print(f"  S2 disabled   : {disable_s2}  (bands 2-11 + NDVI 16 forced to missing on student+teacher)")
 
         sdp_root = Path(sdp_dir)
         gee_root = Path(gee_dir)
@@ -269,6 +270,19 @@ class PairedPixelDataset(Dataset):
                     sdp_x[:, :, 12:14]  = 0.0
                     gee_bm[:, :, 12:14] = 1.0
                     gee_x[:, :, 12:14]  = 0.0
+
+                # --- S2 masking (bands 2-11 + NDVI 16) ---
+                # Forces all S2 optical bands and NDVI to "missing" on both sides.
+                # Trains an S1+SRTM-only model. NPZ shards are untouched.
+                if disable_s2:
+                    sdp_bm[:, :, 2:12] = 1.0
+                    sdp_x[:, :, 2:12]  = 0.0
+                    gee_bm[:, :, 2:12] = 1.0
+                    gee_x[:, :, 2:12]  = 0.0
+                    sdp_bm[:, :, 16]   = 1.0
+                    sdp_x[:, :, 16]    = 0.0
+                    gee_bm[:, :, 16]   = 1.0
+                    gee_x[:, :, 16]    = 0.0
 
             except Exception as e:
                 print(f"  [WARN] Corrupted shard {sdp_path.name} — skipping ({e})")

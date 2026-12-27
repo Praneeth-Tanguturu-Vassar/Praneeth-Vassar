@@ -319,7 +319,8 @@ class ZarrPairedDataset(Dataset):
     def __init__(self, zarr_path: str,
                  stems: Optional[List[str]] = None,
                  verbose: bool = True,
-                 disable_era5: bool = False):
+                 disable_era5: bool = False,
+                 disable_s2: bool = False):
         if not _ZARR_OK:
             raise ImportError("zarr is required: pip install zarr numcodecs")
 
@@ -358,12 +359,15 @@ class ZarrPairedDataset(Dataset):
         # Open read-only — zarr.open on a DirectoryStore is safe for concurrent reads
         self.z            = zarr.open(str(self._path), mode="r")
         self.disable_era5 = disable_era5
+        self.disable_s2   = disable_s2
 
         if verbose:
             print(f"  [ZarrPairedDataset] {self.N:,} pixels from "
                   f"{len(stems)} shards  (T={self.T})")
             print(f"  [ZarrPairedDataset] ERA5 disabled : {disable_era5}  "
                   f"(bands 12-13 forced to missing on student+teacher)")
+            print(f"  [ZarrPairedDataset] S2 disabled   : {disable_s2}  "
+                  f"(bands 2-11 + NDVI 16 forced to missing on student+teacher)")
 
     def __len__(self) -> int:
         return self.N
@@ -383,6 +387,18 @@ class ZarrPairedDataset(Dataset):
             sdp_x[:, 12:14]  = 0.0
             gee_bm[:, 12:14] = 1.0
             gee_x[:, 12:14]  = 0.0
+
+        # S2 masking — bands 2-11 (S2 optical) + band 16 (NDVI, derived from S2).
+        # Zarr store is never modified; masking is load-time only.
+        if self.disable_s2:
+            sdp_bm[:, 2:12] = 1.0
+            sdp_x[:, 2:12]  = 0.0
+            gee_bm[:, 2:12] = 1.0
+            gee_x[:, 2:12]  = 0.0
+            sdp_bm[:, 16]   = 1.0
+            sdp_x[:, 16]    = 0.0
+            gee_bm[:, 16]   = 1.0
+            gee_x[:, 16]    = 0.0
 
         return {
             "x":             torch.from_numpy(sdp_x),

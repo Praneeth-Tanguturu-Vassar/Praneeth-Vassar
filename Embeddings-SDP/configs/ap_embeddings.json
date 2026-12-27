@@ -22,7 +22,7 @@
         "shp_column":          "district_n",
         "active": {
             "S1":            true,
-            "S2":            true,
+            "S2":            false,
             "ERA5":          false,
             "SRTM":          true,
             "DYNAMIC_WORLD": false
@@ -35,7 +35,7 @@
             "name":       "Nandyal",
             "s1_root":    "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/SENTINEL1",
             "s2_root":    "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/Sentinel2",
-            "output_dir": "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/outputV4_disable_era5/embeddings_generation/Nandyal",
+            "output_dir": "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/outputV4_disable_era5_s2/embeddings_generation/Nandyal",
             "shp_value":  "Nandyal"
         },
         {
