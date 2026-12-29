@@ -202,7 +202,7 @@ def read_labels_for_tile(label_src, tile_path: str) -> np.ndarray:
 
 
 def load_dataset(embed_dir, label_path, crop_val, noncrop_val, max_pixels_per_tile):
-    tiles = sorted(glob.glob(os.path.join(embed_dir, "**", "*.tif"), recursive=True))
+    tiles = sorted(glob.glob(os.path.join(embed_dir, "*.tif")))
     if not tiles:
         raise FileNotFoundError(f"No .tif files found in {embed_dir}")
     log.info(f"Found {len(tiles)} embedding tiles.")
@@ -411,7 +411,7 @@ def step2_inference(cfg, P):
     if meta_path.exists():
         expected = joblib.load(meta_path)["n_features"]
 
-    tiles = sorted(glob.glob(os.path.join(cfg.emb_dir, "**", "*.tif"), recursive=True))
+    tiles = sorted(glob.glob(os.path.join(cfg.emb_dir, "*.tif")))
     if not tiles:
         raise FileNotFoundError(f"No .tif tiles found in {cfg.emb_dir}")
     out_root   = P["infer_dir"]
