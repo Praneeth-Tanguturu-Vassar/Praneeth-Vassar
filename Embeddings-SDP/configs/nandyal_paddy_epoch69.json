@@ -1,0 +1,38 @@
+{
+    "parallel_jobs"      : 1,
+    "job_timeout_seconds": 14400,
+
+    "base_config": {
+        "thresholds"         : [0.4, 0.45, 0.5, 0.55, 0.6, 0.65, 0.7],
+        "train_models"       : ["rf", "xgb", "ensemble"],
+        "infer_model"        : "ensemble",
+        "batch_size"         : 10000,
+        "max_pixels_per_tile": 10000,
+        "max_total_pixels"   : 400000,
+        "test_size"          : 0.2,
+        "merge_mode"         : "max",
+        "agri_keep_value"    : 1,
+        "clip_resampling"    : "bilinear",
+        "area_crs"           : "EPSG:32644",
+        "window_size"        : 2048,
+        "overwrite"          : false,
+        "sieve_threshold"    : 100,
+        "sieve_connectivity" : 4
+    },
+
+    "jobs": [
+        {
+            "name"              : "Nandyal_Paddy_epoch69_Training",
+            "mode"              : "training",
+            "crop_name"         : "Paddy",
+            "embeddings_dir"    : "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/outputV4/embeddings_generation/sdp_embeddings_using_epoch69/embeddings",
+            "cls_output_dir"    : "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/outputV4/training_basedon_epoch69",
+            "agri_mask_tif"     : null,
+            "gt_mask_tif"       : "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/GT_Mask/Nandyal_Paddy_final.tif",
+            "training_model_dir": null,
+            "run_tag"           : "",
+            "crop_class_value"  : 2,
+            "non_crop_class_value": 1
+        }
+    ]
+}
