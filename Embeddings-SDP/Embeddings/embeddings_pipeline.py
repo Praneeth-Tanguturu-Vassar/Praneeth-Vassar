@@ -60,8 +60,30 @@ def quality_dir_for(chips_dir: Path) -> Path:
 
 
 # ================================================================ tile I/O
-def write_tile(chips_dir: Path, qual_dir: Path, tile: Tile, emb, qual, tags, tile_px: int):
+def write_tile(chips_dir: Path, qual_dir: Path, tile: Tile, emb, qual, tags, tile_px: int,
+               min_free_gb: float = 0.0):
+    """
+    Write embedding and quality tiles atomically.
+
+    Changes vs original:
+    - Part-file extension changed from .tmp.tif to .tif.part (stale parts cleaned
+      before write; rename to final only after validation).
+    - If min_free_gb > 0, free space on the destination drive is checked before
+      each write; a RuntimeError is raised immediately if the drive is too full.
+    - After writing the .part file, a lightweight rasterio validation is run
+      (band count > 0) before the atomic rename.
+    """
     import rasterio
+    import shutil
+
+    if min_free_gb > 0:
+        free = shutil.disk_usage(chips_dir).free / (1024 ** 3)
+        if free < min_free_gb:
+            raise RuntimeError(
+                f"Drive almost full: {free:.1f} GB free at {chips_dir} "
+                f"(threshold {min_free_gb} GB) — aborting to avoid partial output"
+            )
+
     P  = tile_px
     pe = chips_dir / f"{tile.tid}_emb.tif"
     pq = qual_dir  / f"{tile.tid}_q.tif"
@@ -73,22 +95,41 @@ def write_tile(chips_dir: Path, qual_dir: Path, tile: Tile, emb, qual, tags, til
          qual.reshape(P, P, -1).transpose(2, 0, 1),
          "uint8", None),
     ):
-        tmp = path.with_suffix(".tmp.tif")
-        with rasterio.open(tmp, "w", **_profile(P, P, arr.shape[0], dtype, tile.transform, nod)) as d:
+        part = path.with_name(path.name + ".part")
+        part.unlink(missing_ok=True)   # clean up any stale part from a prior interrupted run
+        with rasterio.open(part, "w", **_profile(P, P, arr.shape[0], dtype, tile.transform, nod)) as d:
             d.write(arr)
             d.update_tags(**tags)
             if dtype in QSCALE:
                 d.scales = [1.0 / QSCALE[dtype]] * arr.shape[0]
             if path is pq:
                 d.descriptions = ("n_optical_dates", "n_radar_dates", "flags")
-        os.replace(tmp, path)   # atomic rename
+        # Validate before rename
+        with rasterio.open(part) as check:
+            if check.count == 0:
+                part.unlink(missing_ok=True)
+                raise RuntimeError(f"Tile written with zero bands: {part}")
+        os.replace(part, path)   # atomic rename
 
 
-def tile_is_done(chips_dir: Path, qual_dir: Path, tile: Tile) -> bool:
-    return (
-        (chips_dir / f"{tile.tid}_emb.tif").exists() and
-        (qual_dir  / f"{tile.tid}_q.tif").exists()
-    )
+def tile_is_done(chips_dir: Path, qual_dir: Path, tile: Tile,
+                 alt_chips_dir: Path | None = None,
+                 alt_qual_dir:  Path | None = None) -> bool:
+    """
+    Return True if both emb and quality tiles exist for *tile*.
+
+    When *alt_chips_dir* / *alt_qual_dir* are provided (the same relative path on
+    the other physical drive), those locations are also checked so the pipeline
+    skips tiles that are already done on either drive.
+    """
+    tid = tile.tid
+    if ((chips_dir / f"{tid}_emb.tif").exists() and
+            (qual_dir  / f"{tid}_q.tif").exists()):
+        return True
+    if alt_chips_dir is not None and alt_qual_dir is not None:
+        return ((alt_chips_dir / f"{tid}_emb.tif").exists() and
+                (alt_qual_dir  / f"{tid}_q.tif").exists())
+    return False
 
 
 # ================================================================ GPU memory helpers
@@ -192,12 +233,15 @@ def _run_pass(
     chips_dir, qual_dir, tags,
     workers, device, n_slots, tile_px,
     oom_wait_max_s: float = 300.0,
+    min_free_gb: float = 0.0,
 ):
     """
     One pass over *pending* tiles using a thread pool for I/O-bound preparation.
     Returns (n_ok, failed_tile_list).
     Tiles with no valid pixels are logged and skipped (not retried).
     Tiles that raised an exception go into *failed* and can be retried.
+
+    *min_free_gb* is forwarded to write_tile() for per-file free-space checking.
     """
     failed = []
     ok     = 0
@@ -240,7 +284,8 @@ def _run_pass(
                     print(f"  - {tile.tid}: no valid pixels, not written")
                     continue
 
-                write_tile(chips_dir, qual_dir, tile, emb, qual, tags, tile_px)
+                write_tile(chips_dir, qual_dir, tile, emb, qual, tags, tile_px,
+                           min_free_gb=min_free_gb)
                 ok += 1
                 q  = qual[valid]
                 print(
@@ -281,6 +326,8 @@ def generate_embeddings(encoder, device, config: dict, sources: dict) -> Path:
     mask_to_aoi  = bool(config.get("mask_to_aoi", True))
     oom_wait_s   = float(config.get("oom_wait_max_seconds", 300.0))
     ovlp         = int(config.get("tile_overlap_px", 0))
+    router       = config.get("_drive_router")          # DriveRouter or None
+    min_free_gb  = float(config.get("_min_free_gb", 0.0))
 
     output_dir.mkdir(parents=True, exist_ok=True)
     chips_dir = output_dir / "embeddings"
@@ -337,7 +384,15 @@ def generate_embeddings(encoder, device, config: dict, sources: dict) -> Path:
         values       = f"unit-length 128-d embedding, {EMB_DTYPE} (/{QSCALE.get(EMB_DTYPE, 1)}); NaN=nodata",
     )
 
-    pending = [t for t in tiles if not tile_is_done(chips_dir, qual_dir, t)]
+    # Determine alt dirs on the other drive (if dual-drive routing is active)
+    alt_chips_dir = alt_qual_dir = None
+    if router is not None:
+        alt = router.alt_dirs(output_dir)
+        if alt:
+            alt_chips_dir, alt_qual_dir = alt
+
+    pending = [t for t in tiles
+               if not tile_is_done(chips_dir, qual_dir, t, alt_chips_dir, alt_qual_dir)]
     print(f"[Embedding] tiles total {len(tiles)}, pending {len(pending)}")
 
     def prepare(t: Tile):
@@ -379,6 +434,7 @@ def generate_embeddings(encoder, device, config: dict, sources: dict) -> Path:
     ok, failed = _run_pass(
         pending, prepare, embedder, chips_dir, qual_dir, tags,
         workers, device, len(slots), tile_px, oom_wait_s,
+        min_free_gb=min_free_gb,
     )
 
     # Second pass — retry failures with 1 worker (reduces concurrent memory pressure)
@@ -387,6 +443,7 @@ def generate_embeddings(encoder, device, config: dict, sources: dict) -> Path:
         ok2, still_failed = _run_pass(
             failed, prepare, embedder, chips_dir, qual_dir, tags,
             1, device, len(slots), tile_px, oom_wait_s,
+            min_free_gb=min_free_gb,
         )
         ok += ok2
         if still_failed:

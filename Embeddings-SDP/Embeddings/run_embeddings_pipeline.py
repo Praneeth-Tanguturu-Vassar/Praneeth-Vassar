@@ -9,6 +9,7 @@ Usage
 -----
     python run_embeddings_pipeline.py                           # uses configs/embeddings.json
     python run_embeddings_pipeline.py configs/nandyal_embeddings.json  # named config
+    python run_embeddings_pipeline.py configs/embeddings.json --plan   # dry-run: show drive routing
 
 How it works
 ------------
@@ -38,6 +39,8 @@ Config keys
 Top-level:
     parallel_jobs        (int, default 1)    : Jobs running concurrently.
     job_timeout_seconds  (int, default 7200) : Per-job wall-clock timeout.
+    drives               (list[str])         : [drive1_root, drive2_root] for dual-drive routing.
+    min_free_gb          (float, default 30) : Minimum free GB on Drive 1 before falling back to Drive 2.
 
 base_config (shared by all jobs; job-level keys override):
     weights_path         (str, REQUIRED)
@@ -55,7 +58,8 @@ folder_paths (list of job dicts):
     s2_root      (str, REQUIRED)
     startdate    (int, REQUIRED)  : YYYYMMDD
     n_months     (int, REQUIRED)  : 1–12
-    output_dir   (str, REQUIRED)
+    output_dir   (str, REQUIRED)  : Absolute path (drive prefix is stripped automatically
+                                    when dual-drive routing is active).
     geojson      (str/dict)       : File path, JSON string, or inline dict.
     # any base_config key can be overridden here per-job
 """
@@ -128,12 +132,21 @@ def _load_shapefile(path: Path, column: str | None, value: str | None) -> dict:
     return {"type": "Feature", "geometry": mapping(geom), "properties": {}}
 
 
-def _load_geojson(value, shp_column: str | None = None, shp_value: str | None = None):
-    """Accept a GeoJSON dict, JSON string, file path (.json/.geojson), or shapefile (.shp/.gpkg)."""
+def _load_geojson(value, shp_column: str | None = None, shp_value: str | None = None,
+                  router=None):
+    """
+    Accept a GeoJSON dict, JSON string, file path (.json/.geojson), or shapefile (.shp/.gpkg).
+
+    When *router* is provided and the path does not exist as-is, both drives are
+    searched in priority order (Drive 1 first) before raising an error.
+    """
     if isinstance(value, dict):
         return value
     if isinstance(value, str):
         p = Path(value)
+        # Resolve through drive router if file is not found at the given path
+        if not p.exists() and router is not None:
+            p = router.resolve_config_file(value)
         if p.exists():
             if p.suffix.lower() in (".shp", ".gpkg"):
                 return _load_shapefile(p, shp_column, shp_value)
@@ -148,10 +161,11 @@ def _load_geojson(value, shp_column: str | None = None, shp_value: str | None = 
     raise TypeError(f"geojson must be dict, JSON string, or file path; got {type(value)}")
 
 
-def _build_job_config(base: dict, job: dict) -> dict:
+def _build_job_config(base: dict, job: dict, router=None, min_free_gb: float = 0.0) -> dict:
     """
     Merge base_config with one folder_paths entry.
     Job-level keys override base-level keys.
+    Injects _drive_router and _min_free_gb for use by embeddings_pipeline.
     """
     cfg = dict(base)
     cfg.update(job)
@@ -159,7 +173,15 @@ def _build_job_config(base: dict, job: dict) -> dict:
         cfg["geojson"],
         shp_column=cfg.get("shp_column"),
         shp_value=cfg.get("shp_value"),
+        router=router,
     )
+    # Resolve input data directories across both drives
+    if router is not None:
+        for key in ("s1_root", "s2_root"):
+            if key in cfg:
+                cfg[key] = str(router.resolve_path(cfg[key]))
+    cfg["_drive_router"] = router
+    cfg["_min_free_gb"]  = min_free_gb
     return cfg
 
 
@@ -172,6 +194,15 @@ def process_job(cfg: dict, logger: logging.Logger) -> Path:
     """
     name = cfg.get("name", cfg.get("output_dir", "?"))
     t0   = time.time()
+
+    # ---- resolve output_dir to the correct drive ----
+    router = cfg.get("_drive_router")
+    if router is not None:
+        resolved = router.resolve_output_dir(cfg["output_dir"])
+        if str(resolved) != cfg["output_dir"]:
+            logger.info(f"[{name}]   output_dir (resolved) : {resolved}")
+        cfg = dict(cfg)   # shallow copy so we don't mutate the shared dict
+        cfg["output_dir"] = str(resolved)
 
     logger.info(f"[{name}] ── START ──────────────────────────────")
     logger.info(f"[{name}]   s1_root    : {cfg['s1_root']}")
@@ -248,6 +279,8 @@ def main(argv=None):
     parser.add_argument("--district", metavar="NAME",
                         help="Run only the district whose 'name' matches NAME (case-insensitive). "
                              "Example: --district Nandyal")
+    parser.add_argument("--plan", action="store_true",
+                        help="Show what would go to each drive without writing any files.")
     args = parser.parse_args(argv)
 
     # ---- load config ----
@@ -263,10 +296,19 @@ def main(argv=None):
     folder_paths  = top.get("folder_paths", [])
     parallel_jobs = int(top.get("parallel_jobs", 1))
     job_timeout   = int(top.get("job_timeout_seconds", 7200))
+    drives_cfg    = top.get("drives", [])
+    min_free_gb   = float(top.get("min_free_gb", 30.0))
 
     if not folder_paths:
         print("ERROR: 'folder_paths' list is empty in config", file=sys.stderr)
         sys.exit(1)
+
+    # ---- dual-drive router (optional) ----
+    router = None
+    if drives_cfg:
+        from drive_router import DriveRouter
+        router = DriveRouter(drives_cfg, min_free_gb)
+        router.validate_mounts()   # hard stop — clear error if either drive is absent
 
     # ---- skip disabled entries ("enabled": false) ----
     folder_paths = [j for j in folder_paths if j.get("enabled", True)]
@@ -298,12 +340,16 @@ def main(argv=None):
     logger.info(f"Job timeout   : {job_timeout}s")
     logger.info(f"Weights       : {base_config.get('weights_path', '(per-job)')}")
     logger.info(f"Log root      : {log_root.resolve()}")
+    if router is not None:
+        for idx, d in enumerate(router.drives, start=1):
+            logger.info(f"Drive {idx}        : {d}  ({router.free_gb(d):.1f} GB free)")
+        logger.info(f"Min free GB   : {min_free_gb}")
     logger.info("=" * 70)
 
     # ---- build and validate per-job configs ----
     job_configs = []
     for idx, job in enumerate(folder_paths):
-        cfg = _build_job_config(base_config, job)
+        cfg  = _build_job_config(base_config, job, router=router, min_free_gb=min_free_gb)
         name = cfg.get("name", f"job_{idx}")
         missing = [k for k in REQUIRED_JOB_KEYS if k not in cfg]
         if missing:
@@ -324,6 +370,45 @@ def main(argv=None):
         sys.exit(1)
 
     logger.info(f"Valid jobs queued: {len(job_configs)}")
+
+    # ---- --plan mode: show routing without writing anything ----
+    if args.plan:
+        logger.info("── PLAN MODE (no files will be written) ──────────────")
+        if router is None:
+            logger.info("  Dual-drive routing is NOT configured ('drives' key absent).")
+            logger.info("  Each job will write to its output_dir as specified.")
+            for cfg in job_configs:
+                logger.info(f"  Job '{cfg.get('name','?')}' → {cfg['output_dir']}")
+        else:
+            logger.info(f"  Drive 1: {router.drives[0]}  ({router.free_gb(router.drives[0]):.1f} GB free)")
+            logger.info(f"  Drive 2: {router.drives[1]}  ({router.free_gb(router.drives[1]):.1f} GB free)")
+            logger.info(f"  Minimum free GB threshold: {min_free_gb}")
+            logger.info("")
+            for cfg in job_configs:
+                # Resolve output dir so we can count existing tiles
+                try:
+                    resolved = router.resolve_output_dir(cfg["output_dir"])
+                    chips_dir = resolved / "embeddings"
+                    # We don't have tiles here (sources not prepared) so just show paths
+                    plan_lines = [
+                        f"  Job: {cfg.get('name','?')}",
+                        f"    output_dir (config) : {cfg['output_dir']}",
+                        f"    output_dir (resolved): {resolved}",
+                        f"    relative path        : {router._rel_path(cfg['output_dir'])}",
+                    ]
+                    # Check both drives for existing work
+                    for didx, drive in enumerate(router.drives, start=1):
+                        rel = router._rel_path(cfg["output_dir"])
+                        c   = drive / rel / "embeddings"
+                        n   = len(list(c.glob("*_emb.tif"))) if c.is_dir() else 0
+                        plan_lines.append(f"    Drive {didx}: {c}  ({n} tiles found)")
+                    for line in plan_lines:
+                        logger.info(line)
+                    logger.info("")
+                except Exception as exc:
+                    logger.warning(f"  Job '{cfg.get('name','?')}': could not resolve — {exc}")
+        logger.info("── END OF PLAN ────────────────────────────────────────")
+        sys.exit(0)
 
     # ---- run jobs ────────────────────────────────────────────────────────
     failed: list[str] = []
