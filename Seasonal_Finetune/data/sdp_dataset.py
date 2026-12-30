@@ -46,13 +46,11 @@ _SF_ROOT = Path(__file__).resolve().parent.parent   # Seasonal_Finetune/
 _KD_ROOT = _SF_ROOT.parent / "GEE_SDP_KD"
 if str(_KD_ROOT) not in sys.path:
     sys.path.insert(0, str(_KD_ROOT))
+if str(_SF_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SF_ROOT))   # SF ahead of KD so utils.drives resolves locally
 
 from vge.constants import normalize, DW_MISSING   # noqa: E402
-
-try:
-    from utils.drives import DriveManager
-except ImportError:
-    DriveManager = None
+from utils.drives import DriveManager              # noqa: E402  → Seasonal_Finetune/utils/drives.py
 
 
 # ===========================================================================

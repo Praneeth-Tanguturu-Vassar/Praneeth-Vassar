@@ -88,9 +88,13 @@ from data_prep.apis.srtm import Terrain
 from data_prep.sdp.file_io import close_all, read_to_grid as _read_wc
 from data_prep.sdp.s2_reader import scan_s2_dir, s2_dekad_composite, S2_BANDS
 from data_prep.sdp.s1_reader import scan_s1_dir, s1_dekad_composite
-from utils.drives import load_drives
+try:
+    from utils.drives import load_drives
+    print("  [OK] utils.drives")
+except ImportError:
+    def load_drives(cfg, **kw): return None   # graceful fallback: single-drive mode
 
-print("  [OK] data_prep modules (era5, srtm, s2_reader, s1_reader, drives)")
+print("  [OK] data_prep modules (era5, srtm, s2_reader, s1_reader)")
 print("SECTION 1: ✓ Imports done\n")
 
 

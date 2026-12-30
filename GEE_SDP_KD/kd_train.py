@@ -444,8 +444,11 @@ if not cfg_path.exists():
 with open(cfg_path) as f:
     C = yaml.safe_load(f)
 
-# --- Dual-drive manager (optional) ---
-from utils.drives import load_drives as _load_drives
+# --- Dual-drive manager (optional — graceful fallback if utils/ not present) ---
+try:
+    from utils.drives import load_drives as _load_drives
+except ImportError:
+    def _load_drives(cfg, **kw): return None
 _drives = _load_drives(C)
 if _drives:
     _drives.check_mounted()

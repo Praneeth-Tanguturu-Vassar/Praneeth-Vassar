@@ -31,13 +31,15 @@ from pathlib import Path
 
 import yaml
 
-# --- Bootstrap sys.path so utils.drives resolves from GEE_SDP_KD/ ---
+# --- Bootstrap sys.path: SF first (owns utils/drives.py), KD second ---
 _SF_ROOT = Path(__file__).resolve().parent.parent   # Seasonal_Finetune/
 _KD_ROOT = _SF_ROOT.parent / "GEE_SDP_KD"
 if str(_KD_ROOT) not in sys.path:
     sys.path.insert(0, str(_KD_ROOT))
+if str(_SF_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SF_ROOT))   # SF ahead of KD so utils.drives resolves locally
 
-from utils.drives import load_drives   # noqa: E402
+from utils.drives import load_drives   # noqa: E402  → Seasonal_Finetune/utils/drives.py
 
 
 def merge_year(year: int, cfg: dict, args, drives=None) -> tuple:

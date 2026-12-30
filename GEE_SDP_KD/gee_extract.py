@@ -68,9 +68,13 @@ except ImportError:
     raise ImportError("numpy not found. Run: pip install numpy")
 
 from gee.extract import ExtractConfig, check_access, extract_tile, init_ee
-from utils.drives import load_drives
+try:
+    from utils.drives import load_drives
+    print("  [OK] utils.drives")
+except ImportError:
+    def load_drives(cfg, **kw): return None
 
-print("  [OK] gee.extract, drives")
+print("  [OK] gee.extract")
 print("SECTION 1: ✓ Imports done\n")
 
 

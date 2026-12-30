@@ -42,6 +42,8 @@ if not _KD_ROOT.exists():
     )
 if str(_KD_ROOT) not in sys.path:
     sys.path.insert(0, str(_KD_ROOT))
+if str(_SF_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SF_ROOT))   # SF ahead of KD so utils.drives resolves locally
 
 
 # =============================================================================

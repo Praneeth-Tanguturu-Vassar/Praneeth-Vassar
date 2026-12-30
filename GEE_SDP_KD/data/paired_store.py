@@ -51,7 +51,7 @@ from torch.utils.data import Dataset
 from vge.constants import normalize, DW_MISSING
 
 try:
-    from utils.drives import DriveManager
+    from utils.drives import DriveManager   # noqa: F401
 except ImportError:
     DriveManager = None
 
