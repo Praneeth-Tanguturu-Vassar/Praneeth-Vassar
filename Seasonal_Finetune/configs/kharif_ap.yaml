@@ -117,6 +117,12 @@ sdp:
   api_retry_rounds:    3
   workers:             4      # parallel tile-processing workers
 
+  # ESA WorldCover v200 GeoTIFF for stratified pixel sampling (1024 px/shard).
+  # Pixel class proportions: crop=546 tree=103 grass=103 shrub=68 built=68 water=68 bare=34 wetland=34
+  # If not set or file missing → falls back to NDVI-quartile stratification (4 bins × 256 px).
+  # Generate with: python scripts/export_worldcover.py --config ... --bbox 76.7 12.6 84.7 19.9 --scale 200
+  worldcover_path: "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/worldcover_ap.tif"
+
 
 # -----------------------------------------------------------------------------
 # Fine-tuning hyperparameters

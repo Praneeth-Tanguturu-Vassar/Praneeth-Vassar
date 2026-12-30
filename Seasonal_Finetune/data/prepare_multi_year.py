@@ -77,16 +77,21 @@ def _build_temp_configs(cfg: dict, year: int, out_dir: str, tmp_dir: Path) -> st
     dist_json_path.write_text(json.dumps(dist_json, indent=2))
 
     # --- Build kd_sdp.yaml style config ---
+    sdp_section = {
+        "india_root":        paths["india_root"],
+        "districts_config":  str(dist_json_path),
+        "out_dir":           out_dir,
+        "sub_tile_px":       int(sdp.get("sub_tile_px", 64)),
+        "skip_era5_srtm":    bool(sdp.get("skip_era5_srtm", False)),
+        "api_fail_threshold": int(sdp.get("api_fail_threshold", 20)),
+        "api_retry_rounds":  int(sdp.get("api_retry_rounds", 3)),
+    }
+    _wc = sdp.get("worldcover_path")
+    if _wc:
+        sdp_section["worldcover_path"] = str(_wc)
+
     kd_cfg = {
-        "sdp": {
-            "india_root":        paths["india_root"],
-            "districts_config":  str(dist_json_path),
-            "out_dir":           out_dir,
-            "sub_tile_px":       int(sdp.get("sub_tile_px", 64)),
-            "skip_era5_srtm":    bool(sdp.get("skip_era5_srtm", False)),
-            "api_fail_threshold": int(sdp.get("api_fail_threshold", 20)),
-            "api_retry_rounds":  int(sdp.get("api_retry_rounds", 3)),
-        },
+        "sdp": sdp_section,
         "gee": {
             "crop_years":  [year],
             "start_month": int(season["start_month"]),
@@ -182,6 +187,34 @@ def main():
         ok = run_year(year, cfg, args)
         if not ok:
             failed.append(year)
+
+    # --- Per-year per-district shard summary ---
+    print(f"\n{'='*70}")
+    print(f"  SHARD SUMMARY  (pixels/shard=1024)")
+    print(f"{'='*70}")
+    out_dir  = Path(cfg["paths"]["out_dir"])
+    dist_cfg = cfg["districts"]
+    enabled_dists = [e["name"] for e in dist_cfg.get("entries", []) if e.get("enabled", True)]
+    total_all = 0
+    for yr in years:
+        year_root = out_dir / f"{yr}_kh"
+        if not year_root.exists():
+            print(f"  {yr}: (output dir not found)")
+            continue
+        yr_total = 0
+        yr_lines = []
+        for dist in enabled_dists:
+            shard_dir = year_root / dist / "sdp_shards"
+            n = len(list(shard_dir.glob("*.npz"))) if shard_dir.exists() else 0
+            ms = next((e["max_shards"] for e in dist_cfg["entries"] if e["name"] == dist), "?")
+            yr_lines.append(f"    {dist:<40}  {n:>4} / {ms} shards  ({n*1024:>8,} px)")
+            yr_total += n
+        print(f"  Year {yr}:")
+        for ln in yr_lines:
+            print(ln)
+        print(f"    {'subtotal':<40}  {yr_total:>4} shards  ({yr_total*1024:>8,} px)")
+        total_all += yr_total
+    print(f"\n  {'ALL YEARS TOTAL':<44}  {total_all:>4} shards  ({total_all*1024:>8,} px)")
 
     print(f"\n{'='*70}")
     if failed:

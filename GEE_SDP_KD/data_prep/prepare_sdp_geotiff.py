@@ -1026,13 +1026,27 @@ else:
 
 print()
 elapsed_total = time.time() - t_start_all
-print(f"  Mode            : {'REPROCESS (target 80)' if args.reprocess else 'NORMAL (target 120)'}")
+print(f"  Mode            : {'REPROCESS' if args.reprocess else 'NORMAL'}  (max_shards={MAX_SHARDS})")
 print(f"  Tiles attempted : {n_ok + n_skip + n_empty}")
 print(f"  Saved (new)     : {n_ok}")
 print(f"  Skipped (valid) : {n_skip}  ← existing NPZ passed corruption check")
 print(f"  Skipped (empty) : {n_empty}  ← all pixels >85% S2 NaN (outside swath / heavy clouds)")
 print(f"  Good shards     : {n_ok + n_skip} / {MAX_SHARDS}")
 print(f"  Elapsed         : {elapsed_total:.1f}s")
+
+# Per-district shard breakdown
+_dist_shards: dict = {}
+for _sp in sorted(out_dir.glob("*/sdp_shards/*.npz")):
+    _dist = _sp.parent.parent.name
+    _dist_shards[_dist] = _dist_shards.get(_dist, 0) + 1
+if _dist_shards:
+    print(f"\n  Shards per district  (pixels/shard={PIXELS_PER_SHARD}):")
+    for _dist, _cnt in sorted(_dist_shards.items()):
+        _ms = next((e["max_shards"] for e in district_entries if e["name"] == _dist), MAX_SHARDS)
+        print(f"    {_dist:<40}  {_cnt:>4} / {_ms} shards  ({_cnt * PIXELS_PER_SHARD:>8,} px)")
+    _total_px = sum(_dist_shards.values()) * PIXELS_PER_SHARD
+    print(f"    {'TOTAL':<40}  {sum(_dist_shards.values()):>4} shards  ({_total_px:>8,} px)")
+
 print("SECTION 8: ✓ Tile processing done\n")
 
 
@@ -1101,7 +1115,7 @@ print("=" * 70)
 if args.dry_run:
     print("  Dry-run mode — no shards written, skipping verification.")
 else:
-    shard_paths = sorted(out_dir.glob("*.npz"))
+    shard_paths = sorted(out_dir.glob("*/sdp_shards/*.npz"))
     print(f"  Shards in {out_dir}: {len(shard_paths)}")
 
     n_bad = 0
@@ -1133,7 +1147,7 @@ print("=" * 70)
 print("SECTION 10: SUMMARY")
 print("=" * 70)
 
-shard_paths = sorted(out_dir.glob("*.npz"))
+shard_paths = sorted(out_dir.glob("*/sdp_shards/*.npz"))
 print(f"  Config            : {args.config}")
 print(f"  S2 root           : {s2_root}")
 print(f"  S1 root           : {s1_root or '(not set)'}")
