@@ -8,7 +8,7 @@
         "infer_model"        : "ensemble",
         "batch_size"         : 10000,
         "max_pixels_per_tile": 10000,
-        "max_total_pixels"   : 400000,
+        "max_total_pixels"   : 750000,
         "test_size"          : 0.2,
         "merge_mode"         : "max",
         "agri_keep_value"    : 1,

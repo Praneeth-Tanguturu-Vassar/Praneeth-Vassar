@@ -262,18 +262,28 @@ def load_dataset(embed_dir, label_path, crop_val, noncrop_val, max_pixels_per_ti
     return X, y
 
 
-def subsample_dataset(X, y, max_total_pixels, random_state=42):
-    n = X.shape[0]
-    if n <= max_total_pixels:
-        return X, y
+def subsample_dataset(X, y, max_total_pixels, random_state=42,
+                      balance_ratio=2.5):
+    """Keep all crop pixels; sample non-crop = n_crop * balance_ratio (1:2.5).
+    Falls back to max_total_pixels cap if the balanced set would exceed it."""
     rng = np.random.RandomState(random_state)
     pos, neg = np.flatnonzero(y == 1), np.flatnonzero(y == 0)
-    n_pos = min(int(round(max_total_pixels * pos.size / n)), pos.size)
-    n_neg = min(max_total_pixels - n_pos, neg.size)
-    sel = np.concatenate([rng.choice(pos, n_pos, replace=False),
-                          rng.choice(neg, n_neg, replace=False)])
+
+    n_pos = pos.size
+    n_neg = min(int(round(n_pos * balance_ratio)), neg.size)
+
+    # Safety cap so we never exceed max_total_pixels
+    if n_pos + n_neg > max_total_pixels:
+        n_pos = min(int(round(max_total_pixels / (1 + balance_ratio))), pos.size)
+        n_neg = min(max_total_pixels - n_pos, neg.size)
+
+    sel = np.concatenate([
+        rng.choice(pos, n_pos, replace=False) if n_pos < pos.size else pos,
+        rng.choice(neg, n_neg, replace=False),
+    ])
     rng.shuffle(sel)
-    log.info(f"Subsampled dataset: {n:,} -> {sel.size:,} pixels")
+    log.info(f"Balanced dataset: {X.shape[0]:,} -> {sel.size:,} px  "
+             f"(crop={n_pos:,}, non-crop={n_neg:,}, ratio=1:{balance_ratio})")
     return np.ascontiguousarray(X[sel], dtype=np.float32), np.ascontiguousarray(y[sel], dtype=np.uint8)
 
 
