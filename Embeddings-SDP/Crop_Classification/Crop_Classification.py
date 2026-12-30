@@ -131,11 +131,15 @@ def build_paths(cfg) -> dict:
     out      = Path(cfg.out_dir)
     name     = cfg.run_name
     thr_tag  = f"{cfg.threshold:g}".replace(".", "_")
+    mosaic   = out / "03_mosaic" / f"{name}_mosaic.tif"
+    # When no agri mask, skip the copy step and read mosaic directly in step 5/6
+    clipped  = (out / "04_agri_clip" / f"{name}_mosaic_clipped.tif"
+                if getattr(cfg, "agri_mask", None) else mosaic)
     return {
         "train_dir":   out / "01_training",
         "infer_dir":   out / "02_inference" / cfg.infer_model,
-        "mosaic_tif":  out / "03_mosaic" / f"{name}_mosaic.tif",
-        "clipped_tif": out / "04_agri_clip" / f"{name}_mosaic_clipped.tif",
+        "mosaic_tif":  mosaic,
+        "clipped_tif": clipped,
         "thr_tif":     out / "05_threshold" / f"{name}_clipped_thr_{thr_tag}.tif",
         "area_json":   out / "06_area" / f"{name}_area_thr_{thr_tag}.json",
     }

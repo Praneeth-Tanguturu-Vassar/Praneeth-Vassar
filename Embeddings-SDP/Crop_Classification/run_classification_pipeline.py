@@ -85,7 +85,14 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import rasterio.errors
+
 import Crop_Classification as cc
+
+# step number → P-dict key of its primary output file
+_STEP_OUTPUT_KEY = {3: "mosaic_tif", 4: "clipped_tif", 5: "thr_tif", 6: "area_json"}
+# reverse: P-dict key → step that produced it
+_KEY_PRODUCER    = {v: k for k, v in _STEP_OUTPUT_KEY.items()}
 
 
 # ============================================================ logger
@@ -254,22 +261,75 @@ def _build_training_P(d: dict, cfg) -> dict:
 
 
 def _build_prediction_P(d: dict, cfg) -> dict:
+    mosaic_tif = Path(cfg.out_dir) / "03_mosaic" / f"{cfg.run_name}_mosaic.tif"
     return {
         "train_dir":   Path(d["training_model_dir"]),
         "infer_dir":   Path(cfg.out_dir) / "02_inference" / cfg.infer_model,
-        "mosaic_tif":  Path(cfg.out_dir) / "03_mosaic"   / f"{cfg.run_name}_mosaic.tif",
-        "clipped_tif": Path(cfg.out_dir) / "04_agri_clip" / f"{cfg.run_name}_mosaic_clipped.tif",
+        "mosaic_tif":  mosaic_tif,
+        "clipped_tif": (Path(cfg.out_dir) / "04_agri_clip" / f"{cfg.run_name}_mosaic_clipped.tif"
+                        if getattr(cfg, "agri_mask", None) else mosaic_tif),
         "thr_tif":     None,
         "area_json":   None,
     }
 
 
-def _run_step(cfg, P: dict, step_num: int):
+def _find_step_fn(step_num: int):
     for num, _name, fn in cc.STEPS:
         if num == step_num:
-            fn(cfg, P)
-            return
+            return fn
     raise ValueError(f"Step {step_num} not found")
+
+
+def _delete_if_exists(path) -> bool:
+    p = Path(str(path))
+    if p.exists():
+        p.unlink()
+        return True
+    return False
+
+
+def _run_step(cfg, P: dict, step_num: int, logger: logging.Logger | None = None):
+    fn = _find_step_fn(step_num)
+    try:
+        fn(cfg, P)
+    except rasterio.errors.RasterioIOError as exc:
+        if logger is None:
+            raise
+        logger.warning(f"[step {step_num}] RasterioIOError — attempting recovery: {exc}")
+
+        # Try to identify the corrupted file from the error message
+        import re
+        bad_path = None
+        m = re.match(r"^(.+?),\s*band\s+\d+", str(exc))
+        if m:
+            candidate = Path(m.group(1).strip())
+            if candidate.exists():
+                bad_path = candidate
+
+        producer = step_num  # assume current step's output is bad
+        if bad_path:
+            for key, snum in _KEY_PRODUCER.items():
+                p_val = P.get(key)
+                if p_val and Path(str(p_val)).resolve() == bad_path.resolve():
+                    producer = snum
+                    break
+            if _delete_if_exists(bad_path):
+                logger.warning(f"[step {step_num}] Deleted corrupted file: {bad_path}")
+
+        # Also delete the current step's own output so it re-runs cleanly
+        cur_out = P.get(_STEP_OUTPUT_KEY.get(step_num))
+        if cur_out:
+            _delete_if_exists(cur_out)
+
+        old_overwrite, cfg.overwrite = cfg.overwrite, True
+        try:
+            if producer != step_num:
+                logger.info(f"[step {step_num}] Re-running step {producer} to regenerate input…")
+                _find_step_fn(producer)(cfg, P)
+            logger.info(f"[step {step_num}] Retrying step {step_num}…")
+            fn(cfg, P)
+        finally:
+            cfg.overwrite = old_overwrite
 
 
 def _run_thr_steps(cfg, P: dict, thresholds: list,
@@ -290,8 +350,8 @@ def _run_thr_steps(cfg, P: dict, thresholds: list,
 
         logger.info(f"[5-6] threshold={t}")
         t0 = time.time()
-        _run_step(cfg, P, 5)
-        _run_step(cfg, P, 6)
+        _run_step(cfg, P, 5, logger)
+        _run_step(cfg, P, 6, logger)
         logger.info(f"  threshold {t} done in {time.time()-t0:.1f}s")
 
         if gt_mask:
@@ -307,7 +367,7 @@ def _run_thr_steps(cfg, P: dict, thresholds: list,
             if ok:
                 P["thr_tif"]   = sieved
                 P["area_json"] = thr_dir / f"{cfg.run_name}_area_thr_{thr_str}_sieved.json"
-                _run_step(cfg, P, 6)
+                _run_step(cfg, P, 6, logger)
                 if gt_mask:
                     _compute_confusion_matrix(
                         sieved, gt_mask,
@@ -343,20 +403,23 @@ def process_job(d: dict, logger: logging.Logger):
 
         P = _build_training_P(d, cfg)
         logger.info(f"[{name}] STEP 1: Training models")
-        _run_step(cfg, P, 1)
+        _run_step(cfg, P, 1, logger)
 
         # After training, automatically run prediction
+        mosaic_tif = Path(cfg.out_dir) / "03_mosaic" / f"{cfg.run_name}_mosaic.tif"
         P_pred = {
             "train_dir":   P["train_dir"],
             "infer_dir":   Path(cfg.out_dir) / "02_inference" / cfg.infer_model,
-            "mosaic_tif":  Path(cfg.out_dir) / "03_mosaic"   / f"{cfg.run_name}_mosaic.tif",
-            "clipped_tif": Path(cfg.out_dir) / "04_agri_clip" / f"{cfg.run_name}_mosaic_clipped.tif",
+            "mosaic_tif":  mosaic_tif,
+            # When no agri mask, use mosaic directly — avoids large file copy
+            "clipped_tif": (Path(cfg.out_dir) / "04_agri_clip" / f"{cfg.run_name}_mosaic_clipped.tif"
+                            if getattr(cfg, "agri_mask", None) else mosaic_tif),
             "thr_tif":     None,
             "area_json":   None,
         }
         for step_num, step_name in [(2, "Inference"), (3, "Mosaic"), (4, "Agri-clip")]:
             logger.info(f"[{name}] STEP {step_num}: {step_name}")
-            _run_step(cfg, P_pred, step_num)
+            _run_step(cfg, P_pred, step_num, logger)
 
         _run_thr_steps(cfg, P_pred, thresholds, gt_mask, sieve_thr, sieve_conn, logger)
 
@@ -366,7 +429,7 @@ def process_job(d: dict, logger: logging.Logger):
         P = _build_prediction_P(d, cfg)
         for step_num, step_name in [(2, "Inference"), (3, "Mosaic"), (4, "Agri-clip")]:
             logger.info(f"[{name}] STEP {step_num}: {step_name}")
-            _run_step(cfg, P, step_num)
+            _run_step(cfg, P, step_num, logger)
         _run_thr_steps(cfg, P, thresholds, gt_mask, sieve_thr, sieve_conn, logger)
 
     else:
