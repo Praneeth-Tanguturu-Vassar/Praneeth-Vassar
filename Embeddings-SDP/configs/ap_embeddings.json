@@ -13,7 +13,7 @@
     "min_free_gb": 50,
 
     "base_config": {
-        "weights_path":        "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/outputV4_disable_era5/runs/kd_ap_v1/checkpoints/sdp_epoch_0044.pt",
+        "weights_path":        "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/outputV4/runs/kd_ap_v1/checkpoints/sdp_best_e0069.pt",
         "cache_dir":           "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/shared_cache",
         "tile_px":             512,
         "tile_overlap_px":     64,
@@ -22,7 +22,7 @@
         "mask_to_aoi":         true,
         "oom_wait_max_seconds": 300,
         "log_dir":             "logs",
-        "startdate":           20250601,
+        "startdate":           20260601,
         "n_months":            5,
         "geojson":             "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/shape_files/AP/AP.shp",
         "shp_column":          "district_n",
