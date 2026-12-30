@@ -175,11 +175,20 @@ def _build_job_config(base: dict, job: dict, router=None, min_free_gb: float = 0
         shp_value=cfg.get("shp_value"),
         router=router,
     )
-    # Resolve input data directories across both drives
+    # Resolve input data directories across both drives.
+    # Uses resolve_data_dir() so that an empty directory on Drive 1 is skipped
+    # and Drive 2 is checked instead.
     if router is not None:
         for key in ("s1_root", "s2_root"):
             if key in cfg:
-                cfg[key] = str(router.resolve_path(cfg[key]))
+                original = cfg[key]
+                resolved = str(router.resolve_data_dir(cfg[key]))
+                cfg[key] = resolved
+                if resolved != original:
+                    import logging as _logging
+                    _logging.getLogger("embeddings").info(
+                        f"  [{key}] resolved: {original} → {resolved}"
+                    )
     cfg["_drive_router"] = router
     cfg["_min_free_gb"]  = min_free_gb
     return cfg

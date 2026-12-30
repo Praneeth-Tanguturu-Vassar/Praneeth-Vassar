@@ -180,6 +180,40 @@ class DriveRouter:
     def resolve_config_file(self, path_str: str) -> Path:
         return self.resolve_path(path_str)
 
+    def resolve_data_dir(self, path_str: str) -> Path:
+        """
+        Like resolve_path() but for S1/S2 data directories.
+
+        A directory that exists but is completely empty is treated as NOT valid
+        and the search continues to the next drive.  This handles the case where
+        the mount point folder exists on Drive 1 but all actual data lives on
+        Drive 2.
+        """
+        def _valid(d: Path) -> bool:
+            return d.is_dir() and any(d.iterdir())
+
+        p = Path(path_str)
+        if _valid(p):
+            return p
+
+        if p.is_absolute():
+            for drive in self.drives:
+                try:
+                    rel = p.relative_to(drive)
+                except ValueError:
+                    continue
+                for d in self.drives:
+                    candidate = d / rel
+                    if _valid(candidate):
+                        return candidate
+        else:
+            for d in self.drives:
+                candidate = d / path_str
+                if _valid(candidate):
+                    return candidate
+
+        return p  # caller gets a natural error
+
     # ------------------------------------------------------------------ plan
     def plan_job(self, name: str, abs_output_dir: str, tiles: list) -> str:
         """
