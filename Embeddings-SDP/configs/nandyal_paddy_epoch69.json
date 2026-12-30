@@ -27,7 +27,7 @@
             "crop_name"         : "Paddy",
             "embeddings_dir"    : "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/outputV4/embeddings_generation/sdp_embeddings_using_epoch69/embeddings",
             "cls_output_dir"    : "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/outputV4/training_basedon_epoch69",
-            "agri_mask_tif"     : null,
+            "agri_mask_tif"     : "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/Agri_Mask/Nandyal_agri_mask.tif",
             "gt_mask_tif"       : "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India/AP/Nandyal/GT_Mask/Nandyal_Paddy_final.tif",
             "training_model_dir": null,
             "run_tag"           : "",

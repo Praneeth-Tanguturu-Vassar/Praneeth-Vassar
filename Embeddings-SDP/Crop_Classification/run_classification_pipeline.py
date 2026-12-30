@@ -297,10 +297,11 @@ def _run_step(cfg, P: dict, step_num: int, logger: logging.Logger | None = None)
             raise
         logger.warning(f"[step {step_num}] RasterioIOError — attempting recovery: {exc}")
 
-        # Try to identify the corrupted file from the error message
+        # Try to identify the corrupted file from the error message.
+        # Rasterio formats errors as: "... /abs/path/to/file.tif, band N: ..."
         import re
         bad_path = None
-        m = re.match(r"^(.+?),\s*band\s+\d+", str(exc))
+        m = re.search(r'(/[^\s,]+\.tif)', str(exc), re.IGNORECASE)
         if m:
             candidate = Path(m.group(1).strip())
             if candidate.exists():
