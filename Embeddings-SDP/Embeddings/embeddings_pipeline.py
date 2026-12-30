@@ -158,7 +158,8 @@ def _wait_for_memory(
         return
     deadline = time.time() + max_wait_s
     while time.time() < deadline:
-        free, _ = torch.cuda.mem_get_info(device)
+        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+        free, _ = torch.cuda.mem_get_info(dev_idx)
         if free / 1e6 >= min_free_mb:
             return
         print(

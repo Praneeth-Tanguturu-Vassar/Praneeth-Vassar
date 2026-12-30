@@ -184,13 +184,30 @@ class DriveRouter:
         """
         Like resolve_path() but for S1/S2 data directories.
 
-        A directory that exists but is completely empty is treated as NOT valid
-        and the search continues to the next drive.  This handles the case where
-        the mount point folder exists on Drive 1 but all actual data lives on
-        Drive 2.
+        A directory is considered valid only if it contains at least one actual
+        FILE (checked up to 3 levels deep to handle VV/VH/date sub-structures).
+        An empty directory, or a directory with only empty sub-directories, is
+        skipped so the search continues to the next drive.
         """
         def _valid(d: Path) -> bool:
-            return d.is_dir() and any(d.iterdir())
+            """True iff d is a dir that has at least one file within 3 levels."""
+            if not d.is_dir():
+                return False
+            try:
+                for lvl1 in d.iterdir():
+                    if lvl1.is_file():
+                        return True
+                    if lvl1.is_dir():
+                        for lvl2 in lvl1.iterdir():
+                            if lvl2.is_file():
+                                return True
+                            if lvl2.is_dir():
+                                for lvl3 in lvl2.iterdir():
+                                    if lvl3.is_file():
+                                        return True
+            except PermissionError:
+                pass
+            return False
 
         p = Path(path_str)
         if _valid(p):
