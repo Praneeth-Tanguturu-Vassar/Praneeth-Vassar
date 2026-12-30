@@ -182,32 +182,19 @@ class DriveRouter:
 
     def all_data_dirs(self, path_str: str) -> list[Path]:
         """
-        Return a list of all drive paths that contain actual data files for
-        path_str (checked up to 3 levels deep).  Drive 1 is first if valid.
+        Return a list of all drive paths where the data directory EXISTS for
+        path_str.  Drive 1 is first if valid.
 
         Unlike resolve_data_dir() which returns the FIRST match, this returns
         ALL matching paths so the caller can scan every drive and merge results.
         Used for s1_root / s2_root where data may be split across drives.
-        """
-        def _valid(d: Path) -> bool:
-            if not d.is_dir():
-                return False
-            try:
-                for lvl1 in d.iterdir():
-                    if lvl1.is_file():
-                        return True
-                    if lvl1.is_dir():
-                        for lvl2 in lvl1.iterdir():
-                            if lvl2.is_file():
-                                return True
-                            if lvl2.is_dir():
-                                for lvl3 in lvl2.iterdir():
-                                    if lvl3.is_file():
-                                        return True
-            except PermissionError:
-                pass
-            return False
 
+        Existence (is_dir) is used rather than a deep file search because
+        S2 and S1 (SDP layout) store files 4–8 levels deep — well beyond any
+        fixed-depth file scan.  The scanners (scan_s1_dir, scan_s2_dir) are
+        responsible for finding the actual files; this method only decides
+        which drive roots to hand to those scanners.
+        """
         p = Path(path_str)
         results: list[Path] = []
 
@@ -223,16 +210,16 @@ class DriveRouter:
             if rel is not None:
                 for d in self.drives:
                     candidate = d / rel
-                    if _valid(candidate) and candidate not in results:
+                    if candidate.is_dir() and candidate not in results:
                         results.append(candidate)
             else:
-                # Path not under any drive — use as-is if valid
-                if _valid(p):
+                # Path not under any drive — use as-is if it exists
+                if p.is_dir():
                     results.append(p)
         else:
             for d in self.drives:
                 candidate = d / path_str
-                if _valid(candidate) and candidate not in results:
+                if candidate.is_dir() and candidate not in results:
                     results.append(candidate)
 
         # Fall back to the original path so the caller always gets something
