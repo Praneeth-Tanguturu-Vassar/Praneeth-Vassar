@@ -68,8 +68,9 @@ except ImportError:
     raise ImportError("numpy not found. Run: pip install numpy")
 
 from gee.extract import ExtractConfig, check_access, extract_tile, init_ee
+from utils.drives import load_drives
 
-print("  [OK] gee.extract")
+print("  [OK] gee.extract, drives")
 print("SECTION 1: ✓ Imports done\n")
 
 
@@ -88,6 +89,7 @@ ap.add_argument("--config",       default="configs/kd_sdp.yaml", help="Path to k
 ap.add_argument("--check-access", action="store_true", help="Verify GEE credentials and exit")
 ap.add_argument("--debug-one",    action="store_true", help="Extract one shard, single-threaded")
 ap.add_argument("--limit",        type=int,            help="Extract only N shards (for quick tests)")
+ap.add_argument("--plan",         action="store_true", help="Show drive plan for GEE shards and exit")
 args = ap.parse_args()
 
 print(f"  Config : {args.config}")
@@ -125,6 +127,17 @@ if "sdp_data_dir" not in C["paths"]:
 
 gee_cfg  = C["gee"]
 SDP_DIR  = Path(C["paths"]["sdp_data_dir"])
+
+# --- Dual-drive manager (optional) ---
+_drives = load_drives(C, plan_mode=args.plan)
+if _drives:
+    _drives.check_mounted()
+    _drives.print_status()
+    if args.plan:
+        _ex = SDP_DIR / "example_district" / "gee_shards" / "example.npz"
+        print(f"  [PLAN] GEE shards would be written under:")
+        print(f"         {_drives.plan(_ex)}")
+        import sys as _sys; _sys.exit(0)
 
 print(f"  GEE project  : {gee_cfg.get('project', '(NOT SET)')}")
 print(f"  GEE out dir  : {gee_cfg.get('out_dir', 'data/gee_shards')}")
@@ -256,19 +269,26 @@ def _shard_to_gee(sdp_path: Path, default_year: int) -> tuple:
         # Legacy flat structure
         _gee_base = Path(cfg.out_dir)
     out_path = _gee_base / rel_path.name
-    if out_path.exists():
+    # Check both drives for an existing valid copy before writing.
+    _existing = (_drives.find_existing(out_path) if _drives
+                 else (out_path if out_path.exists() else None))
+    if _existing is not None:
         # Integrity check: a truncated/empty write leaves a corrupt NPZ.
-        # Try loading it and verifying the required keys before skipping.
         try:
-            _z = np.load(out_path, allow_pickle=False)
+            _z = np.load(_existing, allow_pickle=False)
             _ = _z["x"]; _ = _z["latlon"]   # required keys
             return sdp_path, "skipped"
         except Exception as _e:
-            print(f"  [WARN] {out_path.name}: corrupt/incomplete ({_e}) — re-extracting")
+            print(f"  [WARN] {_existing.name}: corrupt/incomplete ({_e}) — re-extracting")
             try:
-                out_path.unlink()
+                _existing.unlink()
             except OSError:
                 pass
+
+    # Pick the write target drive for this shard.
+    if _drives:
+        _gee_base = _drives.pick_write(out_path).parent
+        out_path  = _gee_base / rel_path.name
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     # --- Load SDP shard ---
@@ -303,7 +323,7 @@ def _shard_to_gee(sdp_path: Path, default_year: int) -> tuple:
     tile_stem = rel_path.stem   # e.g. "T43PGS__r0012_c0023"
 
     from dataclasses import replace as _dc_replace
-    _call_cfg = _dc_replace(cfg, out_dir=str(_gee_base))
+    _call_cfg = _dc_replace(cfg, out_dir=str(_gee_base))   # _gee_base already points to picked drive
 
     result = extract_tile(
         tile_id  = tile_stem,

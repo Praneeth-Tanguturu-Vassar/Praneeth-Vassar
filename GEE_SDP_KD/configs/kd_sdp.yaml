@@ -6,6 +6,20 @@
 # All other values can be used as-is for a first run.
 # =============================================================================
 
+
+# -----------------------------------------------------------------------------
+# Dual-drive configuration (utils/drives.py)
+# Both drives must be mounted at startup.
+# Same folder structure is expected under each root.
+# Writes go to drive[0] if it has ≥ min_free_gb free space, else drive[1].
+# Reads search drive[0] first, then drive[1].
+# -----------------------------------------------------------------------------
+drives:
+  roots:
+    - /media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings
+    - /media/vassarml/Data/GeoAI/Ruman/Embeddings
+  min_free_gb: 30
+
 # -----------------------------------------------------------------------------
 # File / directory paths — EDIT THESE
 # -----------------------------------------------------------------------------
@@ -114,9 +128,9 @@ sdp:
 training:
   seed:                42        # random seed (for reproducibility)
   device:              "cuda:0"  # whichever A4000 is free (~14 GiB usable after clearing other processes)
-  disable_era5:        true      # mask ERA5 bands 12-13 to missing on BOTH student+teacher at load time
+  disable_era5:        false     # mask ERA5 bands 12-13 to missing on BOTH student+teacher at load time
                                  # set false to re-enable ERA5 (no shard changes needed)
-  disable_s2:          true      # mask S2 bands 2-11 + NDVI 16 to missing on BOTH student+teacher at load time
+  disable_s2:          false     # mask S2 bands 2-11 + NDVI 16 to missing on BOTH student+teacher at load time
                                  # trains an S1+SRTM-only model; NPZ/zarr shards are never modified
   epochs:              500       # extended: 5× Rajesh; noise fires at ep50 (10%)
   early_stop_patience: 45       # must be > check_epoch(28) so training survives noise injection and recovery

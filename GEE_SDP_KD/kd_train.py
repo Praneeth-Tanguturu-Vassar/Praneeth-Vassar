@@ -444,6 +444,13 @@ if not cfg_path.exists():
 with open(cfg_path) as f:
     C = yaml.safe_load(f)
 
+# --- Dual-drive manager (optional) ---
+from utils.drives import load_drives as _load_drives
+_drives = _load_drives(C)
+if _drives:
+    _drives.check_mounted()
+    _drives.print_status()
+
 # Extract commonly used sub-configs
 P      = C["paths"]
 TR     = C["training"]
@@ -749,7 +756,8 @@ print("="*70)
 # boundary — so spatially adjacent pixels don't leak between splits.
 # ---------------------------------------------------------------------------
 all_stems = scan_matched_stems(P["sdp_data_dir"], GEE_DATA_DIR,
-                                max_shards=max_shards_to_use)
+                                max_shards=max_shards_to_use,
+                                drives=_drives)
 if len(all_stems) == 0:
     raise FileNotFoundError(
         f"[ERROR] No matched SDP/GEE shard pairs found.\n"
@@ -826,12 +834,14 @@ else:
         sdp_dir=P["sdp_data_dir"], gee_dir=GEE_DATA_DIR,
         include_stems=train_stems, verbose=True,
         disable_era5=_disable_era5, disable_s2=_disable_s2,
+        drives=_drives,
     )
     print(f"  Loading VAL   PairedPixelDataset ({len(val_stems)} shards) ...")
     val_dataset = PairedPixelDataset(
         sdp_dir=P["sdp_data_dir"], gee_dir=GEE_DATA_DIR,
         include_stems=val_stems, verbose=True,
         disable_era5=_disable_era5, disable_s2=_disable_s2,
+        drives=_drives,
     )
 
 _bs = TR["batch_size"]
@@ -1397,20 +1407,29 @@ for epoch in range(start_epoch, TR["epochs"]):
     for _old_last in ckpt_dir.glob("sdp_last_e*.pt"):
         _old_last.unlink()
     last_path = ckpt_dir / f"sdp_last_e{epoch:04d}.pt"
-    torch.save(ckpt_payload, last_path)
+    if _drives:
+        last_path = _drives.atomic_save_pt(last_path, ckpt_payload)
+    else:
+        torch.save(ckpt_payload, last_path)
     print(f"  Saved: {last_path}")
 
     # Save best — keep all sdp_best_* (or delete old ones via keep_last below)
     if is_best:
         best_path = ckpt_dir / f"sdp_best_e{epoch:04d}.pt"
-        torch.save(ckpt_payload, best_path)
+        if _drives:
+            best_path = _drives.atomic_save_pt(best_path, ckpt_payload)
+        else:
+            torch.save(ckpt_payload, best_path)
         print(f"  Saved: {best_path}  (new best!)")
 
     # Save periodic checkpoint every save_every epochs
     save_every = CKP.get("save_every", 5)
     if (epoch + 1) % save_every == 0:
         ep_path = ckpt_dir / f"sdp_epoch_{epoch:04d}.pt"
-        torch.save(ckpt_payload, ep_path)
+        if _drives:
+            ep_path = _drives.atomic_save_pt(ep_path, ckpt_payload)
+        else:
+            torch.save(ckpt_payload, ep_path)
         print(f"  Saved: {ep_path}")
 
         # Clean up old periodic checkpoints (keep last N)

@@ -88,8 +88,9 @@ from data_prep.apis.srtm import Terrain
 from data_prep.sdp.file_io import close_all, read_to_grid as _read_wc
 from data_prep.sdp.s2_reader import scan_s2_dir, s2_dekad_composite, S2_BANDS
 from data_prep.sdp.s1_reader import scan_s1_dir, s1_dekad_composite
+from utils.drives import load_drives
 
-print("  [OK] data_prep modules (era5, srtm, s2_reader, s1_reader)")
+print("  [OK] data_prep modules (era5, srtm, s2_reader, s1_reader, drives)")
 print("SECTION 1: ✓ Imports done\n")
 
 
@@ -118,6 +119,8 @@ ap.add_argument("--workers",    type=int, default=4,
 ap.add_argument("--max-shards", type=int, default=None,
                 help="Stop after writing this many good shards "
                      "(overrides hardcoded 120 normal / 80 reprocess).")
+ap.add_argument("--plan", action="store_true",
+                help="Print which drive each shard would be written to, then exit.")
 args = ap.parse_args()
 
 print(f"  Config    : {args.config}")
@@ -153,6 +156,16 @@ sdp_cfg = c["sdp"]
 
 out_dir     = Path(args.out_dir or sdp_cfg.get("out_dir", "data/sdp_shards"))
 sub_tile_px = int(sdp_cfg.get("sub_tile_px", 256))
+
+# --- Dual-drive manager (optional — None if drives: not in config) ---
+_drives = load_drives(c, plan_mode=args.plan)
+if _drives:
+    _drives.check_mounted()
+    _drives.print_status()
+    if args.plan:
+        print(f"  [PLAN] Shards would be written under:")
+        print(f"         {_drives.plan(out_dir / 'example_district' / 'sdp_shards' / 'example.npz')}")
+        import sys as _sys; _sys.exit(0)
 
 # ---------------------------------------------------------------------------
 # Multi-district mode: load districts_config JSON and build (s2_root, s1_root,
@@ -697,13 +710,16 @@ def _process_one_tile(tile_num: int, tile: dict) -> str:
     tile_out_dir = out_dir / _dist_name / "sdp_shards"
     tile_out_dir.mkdir(parents=True, exist_ok=True)
     out_path = tile_out_dir / f"{tile_id}.npz"
-    if out_path.exists() and not args.reprocess:
-        if _is_valid_npz(out_path):
-            if verbose:
-                _safe_print(f"  [{tile_num+1}/{_total_tiles}] [SKIP] {tile_id} (valid)")
-            return "skip"
-        else:
-            _safe_print(f"  [{tile_num+1}/{_total_tiles}] [CORRUPT] {tile_id} — reprocessing")
+    if not args.reprocess:
+        _existing = (_drives.find_existing(out_path) if _drives
+                     else (out_path if out_path.exists() else None))
+        if _existing is not None:
+            if _is_valid_npz(_existing):
+                if verbose:
+                    _safe_print(f"  [{tile_num+1}/{_total_tiles}] [SKIP] {tile_id} (valid on {_existing})")
+                return "skip"
+            else:
+                _safe_print(f"  [{tile_num+1}/{_total_tiles}] [CORRUPT] {tile_id} — reprocessing")
 
     t0 = time.time()
     if verbose:
@@ -910,8 +926,7 @@ def _process_one_tile(tile_num: int, tile: dict) -> str:
     if args.dry_run:
         return "dry"
 
-    np.savez_compressed(
-        out_path,
+    _npz_kwargs = dict(
         x=x,
         dw=dw,
         latlon=latlon,
@@ -921,6 +936,10 @@ def _process_one_tile(tile_num: int, tile: dict) -> str:
         dates=np.array([s["date"] for s in slots_yr]),
         tile_id=np.array(tile_id),
     )
+    if _drives:
+        _drives.atomic_save_npz(out_path, check_valid=_is_valid_npz, **_npz_kwargs)
+    else:
+        np.savez_compressed(out_path, **_npz_kwargs)
 
     # Q5: Track tiles whose ERA5 / SRTM fetch failed so they can be retried
     # at the end of the run. The NPZ is still written (with NaN bands) so the

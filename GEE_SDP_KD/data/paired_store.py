@@ -42,7 +42,7 @@ from __future__ import annotations
 
 import glob
 from pathlib import Path
-from typing import Optional, Set
+from typing import List, Optional, Set
 
 import numpy as np
 import torch
@@ -50,13 +50,19 @@ from torch.utils.data import Dataset
 
 from vge.constants import normalize, DW_MISSING
 
+try:
+    from utils.drives import DriveManager
+except ImportError:
+    DriveManager = None
+
 
 # ===========================================================================
 # Stem scanner — fast metadata scan, no pixel loads
 # ===========================================================================
 
 def scan_matched_stems(sdp_dir: str, gee_dir: str,
-                       max_shards: Optional[int] = None) -> list:
+                       max_shards: Optional[int] = None,
+                       drives: Optional["DriveManager"] = None) -> list:
     """
     Return a list of shard stems present in both sdp_dir and gee_dir.
     Does NOT load any pixel data — reads only filenames.
@@ -67,19 +73,29 @@ def scan_matched_stems(sdp_dir: str, gee_dir: str,
         sdp_dir     Path to SDP shard folder.
         gee_dir     Path to GEE shard folder.
         max_shards  If set, cap the returned list at this count.
+        drives      DriveManager — when provided, searches both drives for shards.
 
     Returns:
         Sorted list of matched shard stem strings.
     """
     sdp_root = Path(sdp_dir)
     gee_root = Path(gee_dir)
-    # Auto-detect new district structure: {base}/*/sdp_shards/*.npz + */gee_shards/*.npz
-    # Falls back to legacy flat rglob when the new subdir pattern finds nothing.
-    _sdp_files = list(sdp_root.glob("*/sdp_shards/**/*.npz"))
-    _gee_files = list(gee_root.glob("*/gee_shards/**/*.npz"))
-    if not _sdp_files:
-        _sdp_files = list(sdp_root.rglob("*.npz"))
-        _gee_files = list(gee_root.rglob("*.npz"))
+
+    if drives is not None:
+        _sdp_files = drives.glob_all_drives(sdp_root, "*/sdp_shards/**/*.npz")
+        _gee_files = drives.glob_all_drives(gee_root, "*/gee_shards/**/*.npz")
+        if not _sdp_files:
+            _sdp_files = drives.glob_all_drives(sdp_root, "**/*.npz")
+            _gee_files = drives.glob_all_drives(gee_root, "**/*.npz")
+    else:
+        # Auto-detect new district structure: {base}/*/sdp_shards/*.npz + */gee_shards/*.npz
+        # Falls back to legacy flat rglob when the new subdir pattern finds nothing.
+        _sdp_files = list(sdp_root.glob("*/sdp_shards/**/*.npz"))
+        _gee_files = list(gee_root.glob("*/gee_shards/**/*.npz"))
+        if not _sdp_files:
+            _sdp_files = list(sdp_root.rglob("*.npz"))
+            _gee_files = list(gee_root.rglob("*.npz"))
+
     gee_stems = {p.stem for p in _gee_files}
     matched = sorted(p.stem for p in _sdp_files if p.stem in gee_stems)
     if max_shards is not None:
@@ -105,7 +121,8 @@ class PairedPixelDataset(Dataset):
     def __init__(self, sdp_dir: str, gee_dir: str,
                  max_shards: Optional[int] = None, verbose: bool = True,
                  include_stems: Optional[Set[str]] = None,
-                 disable_era5: bool = False, disable_s2: bool = False):
+                 disable_era5: bool = False, disable_s2: bool = False,
+                 drives: Optional["DriveManager"] = None):
         print(f"\n{'='*60}")
         print(f"[PairedPixelDataset] INITIALIZING PAIRED DATA STORE")
         print(f"{'='*60}")
@@ -119,17 +136,26 @@ class PairedPixelDataset(Dataset):
 
         # --- Collect matched shard pairs ---
         # Auto-detect new district structure: {base}/*/sdp_shards/*.npz + */gee_shards/*.npz
-        # Falls back to legacy flat rglob.
-        sdp_files = sorted(sdp_root.glob("*/sdp_shards/**/*.npz"))
-        if not sdp_files:
-            sdp_files = sorted(sdp_root.rglob("*.npz"))
+        # Falls back to legacy flat rglob. When drives= is provided, search both drives.
+        if drives is not None:
+            sdp_files = drives.glob_all_drives(sdp_root, "*/sdp_shards/**/*.npz")
+            if not sdp_files:
+                sdp_files = drives.glob_all_drives(sdp_root, "**/*.npz")
+            _gee_files = drives.glob_all_drives(gee_root, "*/gee_shards/**/*.npz")
+            if not _gee_files:
+                _gee_files = drives.glob_all_drives(gee_root, "**/*.npz")
+        else:
+            sdp_files = sorted(sdp_root.glob("*/sdp_shards/**/*.npz"))
+            if not sdp_files:
+                sdp_files = sorted(sdp_root.rglob("*.npz"))
+            _gee_files = list(gee_root.glob("*/gee_shards/**/*.npz")) or list(gee_root.rglob("*.npz"))
+
         if not sdp_files:
             raise FileNotFoundError(
                 f"\n[PairedPixelDataset] ERROR: No .npz shards found under '{sdp_dir}'.\n"
                 f"  Run prepare_sdp_data.py first."
             )
 
-        _gee_files = list(gee_root.glob("*/gee_shards/**/*.npz")) or list(gee_root.rglob("*.npz"))
         gee_index = {p.stem: p for p in _gee_files}
         print(f"  GEE shards found : {len(gee_index)}")
 

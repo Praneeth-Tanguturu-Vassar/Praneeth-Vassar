@@ -1,0 +1,186 @@
+# =============================================================================
+# kharif_ap.yaml — Kharif Seasonal SSL Fine-tuning Configuration
+# Season: May 1 – Nov 30 (7 months, 21 dekad timesteps)
+# =============================================================================
+# Edit paths before running.
+#
+# Workflow:
+#   1. Prepare SDP shards per year:
+#        python data/prepare_multi_year.py --config configs/kharif_ap.yaml
+#   2. Merge shards (rename stems with year suffix):
+#        python data/merge_shards.py --config configs/kharif_ap.yaml
+#   3. Run fine-tuning:
+#        python finetune.py --config configs/kharif_ap.yaml
+#        python finetune.py --config configs/kharif_ap.yaml --resume
+# =============================================================================
+
+
+# -----------------------------------------------------------------------------
+# Dual-drive configuration (GEE_SDP_KD/utils/drives.py)
+# Both drives must be mounted at startup.
+# Same folder structure is expected under each root.
+# Writes go to drive[0] if it has ≥ min_free_gb free space, else drive[1].
+# Reads search drive[0] first, then drive[1].
+# -----------------------------------------------------------------------------
+drives:
+  roots:
+    - /media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings
+    - /media/vassarml/Data/GeoAI/Ruman/Embeddings
+  min_free_gb: 30
+
+
+# -----------------------------------------------------------------------------
+# Kharif season definition
+# -----------------------------------------------------------------------------
+season:
+  start_month: 5           # May
+  n_months:    7           # May – November (7 months, 21 dekad timesteps)
+  years:       [2024, 2025, 2026]   # crop years to include; add more without code changes
+
+
+# -----------------------------------------------------------------------------
+# File / directory paths — EDIT THESE
+# -----------------------------------------------------------------------------
+paths:
+  # Starting checkpoint: student model weights from KD training.
+  # Only the encoder (and optionally decoder) weights are loaded; optimizer state is ignored.
+  checkpoint:  "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/outputV4_disable_era5/runs/kd_ap_v1/checkpoints/sdp_epoch_0044.pt"
+
+  # Machine-specific root containing India/AP/Nandyal/Sentinel2, etc.
+  # Change this path when running on agri-cluster.
+  india_root:  "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India"
+
+  # Base dir for per-year SDP shards.
+  # Layout written by prepare_multi_year.py:
+  #   {out_dir}/{year}_kh/{district}/sdp_shards/{stem}.npz
+  out_dir:     "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/seasonal_kharif/sdp_shards"
+
+  # Merged shards (all years combined, stems renamed with _{year}kh suffix).
+  # Written by merge_shards.py; read by finetune.py.
+  merged_dir:  "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/seasonal_kharif/merged_shards"
+
+  # Training outputs (checkpoints, logs)
+  run_dir:     "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/seasonal_kharif/runs/kharif_ft_v1"
+
+  # Shared ERA5 / SRTM cache (same as KD pipeline — reuse existing warm cache)
+  cache_dir:   "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/shared_cache"
+
+
+# -----------------------------------------------------------------------------
+# Districts — subset of AP districts to include in seasonal training
+# Set enabled: false to skip a district temporarily.
+# -----------------------------------------------------------------------------
+districts:
+  state:        "AP"
+  s2_subfolder: "Sentinel2"
+  s1_subfolder: "SENTINEL1"
+  entries:
+    - name:       "Nandyal"
+      enabled:    true
+      max_shards: 300
+    - name:       "Tirupati"
+      enabled:    false
+      max_shards: 300
+    - name:       "Ananthapuramu"
+      enabled:    false
+      max_shards: 300
+    - name:       "Prakasam"
+      enabled:    false
+      max_shards: 300
+    - name:       "West_Godavari"
+      enabled:    false
+      max_shards: 300
+    - name:       "Y_S_R_"
+      enabled:    false
+      max_shards: 300
+    - name:       "Sri_Potti_Sriramulu_Nellore"
+      enabled:    false
+      max_shards: 300
+    - name:       "Sri_Sathya_Sai"
+      enabled:    false
+      max_shards: 300
+    - name:       "Alluri_Sitharama_Raju"
+      enabled:    false
+      max_shards: 300
+    - name:       "Polavaram"
+      enabled:    false
+      max_shards: 300
+
+
+# -----------------------------------------------------------------------------
+# SDP shard preparation settings (used by prepare_multi_year.py)
+# -----------------------------------------------------------------------------
+sdp:
+  sub_tile_px:         64     # 64 → 4,096 px/shard (GEE safe limit)
+  skip_era5_srtm:      false  # fetch ERA5 + SRTM from APIs (recommended)
+  api_fail_threshold:  20
+  api_retry_rounds:    3
+  workers:             4      # parallel tile-processing workers
+
+
+# -----------------------------------------------------------------------------
+# Fine-tuning hyperparameters
+# -----------------------------------------------------------------------------
+training:
+  seed:                42
+  device:              "cuda:0"
+  epochs:              150
+  early_stop_patience: 20
+  batch_size:          256
+  num_workers:         8
+  # max_sequence_length: loaded from checkpoint (encoder.max_sequence_length).
+  # The fine-tuned model processes 7-month (21 dekad) windows; the encoder
+  # supports up to its trained max (72) so 21-step inputs work unchanged.
+  warmup_frac:         0.05
+  max_shards:          2000  # max merged shards to load (across all years + districts)
+
+
+# -----------------------------------------------------------------------------
+# Optimizer (AdamW)
+# -----------------------------------------------------------------------------
+optimizer:
+  lr:              0.00001   # 10× lower than KD (fine-tuning, not training from scratch)
+  weight_decay:    0.05
+  betas:           [0.9, 0.95]
+  clip_grad_norm:  1.0
+
+
+# -----------------------------------------------------------------------------
+# SSL loss weights — no KD loss (pure self-supervised fine-tuning)
+# combined loss = mae * l_mae + bt * l_bt + curve * l_curve
+# -----------------------------------------------------------------------------
+loss_weights:
+  mae:   1.0   # MAE reconstruction (hidden-token prediction)
+  bt:    1.0   # Barlow Twins (redundancy reduction / collapse prevention)
+  curve: 0.2   # Curve (monthly NDVI/VV/VH phenology)
+
+
+# -----------------------------------------------------------------------------
+# SSL window config
+# Kharif season is 7 months (21 dekads). Max window length = n_months (7).
+# -----------------------------------------------------------------------------
+ssl_window:
+  lengths:  [1, 2, 3, 4, 6, 7]   # window sizes in months (max must be ≤ n_months)
+  weights:  [1, 1, 2, 1, 2, 1]   # 3-month and 6-month sampled 2× more
+  mask_ratio:        0.75
+  strategy_probs:    [0.2, 0.2, 0.2, 0.2, 0.2]   # random/channel_groups/contiguous/timesteps/optical_blackout
+  view_keep_optical: [0.4, 1.0]
+  view_keep_radar:   [0.5, 1.0]
+  p_view_no_dw:      0.5          # fraction of pixels where all DW tokens are blanked
+
+
+# -----------------------------------------------------------------------------
+# Checkpoint saving
+# -----------------------------------------------------------------------------
+checkpointing:
+  save_every: 5     # save a periodic checkpoint every N epochs
+  keep_last:  3     # keep only the last N periodic checkpoints
+
+
+# -----------------------------------------------------------------------------
+# Logging
+# -----------------------------------------------------------------------------
+logging:
+  print_every:     10    # print batch-level metrics every N batches
+  eval_every:       5    # run eff_rank eval every N epochs (0 = disabled)
+  eval_max_pixels: 20000
