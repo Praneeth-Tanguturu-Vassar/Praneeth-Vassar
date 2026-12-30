@@ -180,6 +180,66 @@ class DriveRouter:
     def resolve_config_file(self, path_str: str) -> Path:
         return self.resolve_path(path_str)
 
+    def all_data_dirs(self, path_str: str) -> list[Path]:
+        """
+        Return a list of all drive paths that contain actual data files for
+        path_str (checked up to 3 levels deep).  Drive 1 is first if valid.
+
+        Unlike resolve_data_dir() which returns the FIRST match, this returns
+        ALL matching paths so the caller can scan every drive and merge results.
+        Used for s1_root / s2_root where data may be split across drives.
+        """
+        def _valid(d: Path) -> bool:
+            if not d.is_dir():
+                return False
+            try:
+                for lvl1 in d.iterdir():
+                    if lvl1.is_file():
+                        return True
+                    if lvl1.is_dir():
+                        for lvl2 in lvl1.iterdir():
+                            if lvl2.is_file():
+                                return True
+                            if lvl2.is_dir():
+                                for lvl3 in lvl2.iterdir():
+                                    if lvl3.is_file():
+                                        return True
+            except PermissionError:
+                pass
+            return False
+
+        p = Path(path_str)
+        results: list[Path] = []
+
+        if p.is_absolute():
+            # Strip drive prefix to get relative part, then check all drives
+            rel = None
+            for drive in self.drives:
+                try:
+                    rel = p.relative_to(drive)
+                    break
+                except ValueError:
+                    continue
+            if rel is not None:
+                for d in self.drives:
+                    candidate = d / rel
+                    if _valid(candidate) and candidate not in results:
+                        results.append(candidate)
+            else:
+                # Path not under any drive — use as-is if valid
+                if _valid(p):
+                    results.append(p)
+        else:
+            for d in self.drives:
+                candidate = d / path_str
+                if _valid(candidate) and candidate not in results:
+                    results.append(candidate)
+
+        # Fall back to the original path so the caller always gets something
+        if not results:
+            results.append(p)
+        return results
+
     def resolve_data_dir(self, path_str: str) -> Path:
         """
         Like resolve_path() but for S1/S2 data directories.

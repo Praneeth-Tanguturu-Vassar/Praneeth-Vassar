@@ -107,8 +107,10 @@ def prepare_sources(config: dict) -> dict:
     -------
     dict  with keys: s2_idx, s1_idx, era5, terrain, slots, tiles, geom, active.
     """
-    s1_root    = config["s1_root"]
-    s2_root    = config["s2_root"]
+    # Support multiple roots per modality (dual-drive: data split across drives).
+    # s1_roots / s2_roots are set by the drive router; fall back to singular keys.
+    s1_roots   = config.get("s1_roots") or [config["s1_root"]]
+    s2_roots   = config.get("s2_roots") or [config["s2_root"]]
     startdate  = config["startdate"]
     n_months   = int(config["n_months"])
     geojson    = config["geojson"]
@@ -128,14 +130,41 @@ def prepare_sources(config: dict) -> dict:
     print(f"[DataPrep] Period : {slots[0]['start']} .. {slots[-1]['end']}  "
           f"({n_months} month(s), {len(slots)} dekads)")
     print(f"[DataPrep] Scanning: {scan_start} → {scan_end}")
+    if len(s2_roots) > 1:
+        print(f"[DataPrep] S2 roots ({len(s2_roots)}): {s2_roots}")
+    if len(s1_roots) > 1:
+        print(f"[DataPrep] S1 roots ({len(s1_roots)}): {s1_roots}")
 
     # -------------------------------------------------------------------- S2
-    print(f"[DataPrep] Scanning S2: {s2_root}")
-    s2_idx = scan_s2_dir(s2_root, scan_start, scan_end) if active.get("S2", True) else {}
+    # Scan every root and merge: union by date → granule key → band paths.
+    # If the same granule key appears on both drives, the later drive wins
+    # (Drive 1 is scanned first, Drive 2 may add or override).
+    s2_idx: dict = {}
+    if active.get("S2", True):
+        for root in s2_roots:
+            print(f"[DataPrep] Scanning S2: {root}")
+            partial = scan_s2_dir(root, scan_start, scan_end)
+            for date, granules in partial.items():
+                s2_idx.setdefault(date, {}).update(granules)
+    else:
+        print(f"[DataPrep] S2: disabled")
 
     # -------------------------------------------------------------------- S1
-    print(f"[DataPrep] Scanning S1: {s1_root}")
-    s1_idx = scan_s1_dir(s1_root, scan_start, scan_end) if active.get("S1", True) else []
+    # Scan every root and merge: concatenate all (date, pols) tuples, then
+    # de-duplicate by date so the same acquisition isn't encoded twice.
+    s1_idx: list = []
+    if active.get("S1", True):
+        seen_s1_dates: set = set()
+        for root in s1_roots:
+            print(f"[DataPrep] Scanning S1: {root}")
+            partial = scan_s1_dir(root, scan_start, scan_end)
+            for entry in partial:
+                date = entry[0]
+                if date not in seen_s1_dates:
+                    s1_idx.append(entry)
+                    seen_s1_dates.add(date)
+    else:
+        print(f"[DataPrep] S1: disabled")
 
     # ------------------------------------------------------------------ ERA5
     cache_dir.mkdir(parents=True, exist_ok=True)
