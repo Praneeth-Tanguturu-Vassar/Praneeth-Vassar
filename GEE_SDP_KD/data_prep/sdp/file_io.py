@@ -98,7 +98,24 @@ def read_to_grid(
     lon1, lat0 = lon0 + W * dst_transform.a, lat1 + H * dst_transform.e
 
     try:
-        src    = _open(path)
+        src = _open(path)
+
+        # --- Corruption guard: no geotransform → identity matrix → reproject hangs ---
+        if src.transform.is_identity:
+            # Evict from cache and close before deleting
+            _get_cache().pop(path, None)
+            try:
+                src.close()
+            except Exception:
+                pass
+            try:
+                Path(path).unlink()
+                print(f"    [file_io] REMOVED (no geotransform): {path}")
+            except Exception as _del_err:
+                print(f"    [file_io] CORRUPTED (no geotransform, could not remove): "
+                      f"{Path(path).name}: {_del_err}")
+            return None
+
         s_crs  = src.crs or CRS.from_epsg(4326)
         # Transform destination bounds to source CRS for window calculation
         if s_crs.to_epsg() != 4326:
