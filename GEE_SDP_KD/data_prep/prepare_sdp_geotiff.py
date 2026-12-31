@@ -203,8 +203,8 @@ if _dc_path_raw and _india_roots:
         if not _d.get("enabled", True):
             continue
         # Collect s2_roots / s1_roots from all configured drives (priority order preserved).
-        _s2_roots: List[str] = []
-        _s1_roots: List[str] = []
+        _s2_roots = []
+        _s1_roots = []
         for _ir in _india_roots:
             _sr = Path(_ir) / _state
             _s2 = _sr / _d["name"] / _s2_sub
