@@ -44,7 +44,7 @@ season:
 paths:
   # Starting checkpoint: student model weights from KD training.
   # Only the encoder (and optionally decoder) weights are loaded; optimizer state is ignored.
-  checkpoint:  "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/outputV4_disable_era5/runs/kd_ap_v1/checkpoints/sdp_epoch_0044.pt"
+  checkpoint:  "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/outputV4/runs/kd_ap_v1/checkpoints/sdp_best_e0069.pt"
 
   # Machine-specific root containing India/AP/Nandyal/Sentinel2, etc.
   # Change this path when running on agri-cluster.
@@ -77,13 +77,13 @@ districts:
   entries:
     - name:       "Nandyal"
       enabled:    true
-      max_shards: 300
+      max_shards: 1000
     - name:       "Tirupati"
       enabled:    false
       max_shards: 300
     - name:       "Ananthapuramu"
-      enabled:    false
-      max_shards: 300
+      enabled:    true
+      max_shards: 1000
     - name:       "Prakasam"
       enabled:    false
       max_shards: 300
