@@ -191,7 +191,6 @@ _IST       = _dt.timezone(_dt.timedelta(hours=5, minutes=30))
 _now_ist   = _dt.datetime.now(_IST)
 _log_name  = f"extraction_log_{_now_ist.strftime('%Y-%m-%d_%H-%M-%S')}_IST.log"
 _log_path  = out_dir / _log_name
-global _log_file
 _log_file  = open(_log_path, "w")
 _log_file.write(f"# GEE Spatial Extraction Log\n")
 _log_file.write(f"# Started : {_now_ist.strftime('%Y-%m-%d %H:%M:%S IST')}\n")
