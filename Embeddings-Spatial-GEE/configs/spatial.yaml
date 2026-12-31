@@ -16,8 +16,7 @@
 # -----------------------------------------------------------------------------
 drives:
   roots:
-    - /media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings
-    - /media/vassarml/Data/GeoAI/Ruman/Embeddings
+    - /home/praneeth/data/deployment/media/GeoAI/Embeddings
   min_free_gb: 30
 
 
@@ -27,15 +26,14 @@ drives:
 paths:
   # Rajesh's pretrained encoder + decoder weights.
   # Taken directly from GEE_SDP_KD config (paths.teacher_checkpoint).
-  encoder_weights: "/media/vassarml/HDD/Praneeth/Weights/best.pt"
+  encoder_weights: "/home/praneeth/data/deployment/media/GeoAI/Embeddings/Weights/best.pt"
 
   # Spatial 32×32 grid shards produced by gee_extract_spatial.py.
-  # Layout (FLAT): {sdp_data_dir}/{tile_id}_r{row:02d}_c{col:02d}.npz
-  #   district name is embedded in tile_id, e.g. Nandyal__x+07714567_y+0151234_r00_c00.npz
-  sdp_data_dir: "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/spatial/npz_shards"
+  # Layout: {sdp_data_dir}/{district}/{year}/{tile_id}_r{row:02d}_c{col:02d}.npz
+  sdp_data_dir: "/home/praneeth/data/deployment/media/GeoAI/Embeddings/results/spatial/npz_shards"
 
   # Where training outputs (checkpoints, logs) are saved.
-  run_dir: "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/spatial/runs/natten_v1"
+  run_dir: "/home/praneeth/data/deployment/media/GeoAI/Embeddings/results/spatial/runs/natten_v1"
 
 
 # -----------------------------------------------------------------------------
@@ -142,9 +140,9 @@ logging:
 gee:
   project:     "mh-classification-embeddingsv2"
 
-  # Where spatial shards are saved (FLAT — no sub-folders)
-  # Layout: {out_dir}/{tile_id}_r{row:02d}_c{col:02d}.npz
-  out_dir:     "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/spatial/npz_shards"
+  # Where spatial shards are saved
+  # Layout: {out_dir}/{district}/{year}/{tile_id}_r{row:02d}_c{col:02d}.npz
+  out_dir:     "/home/praneeth/data/deployment/media/GeoAI/Embeddings/results/spatial/npz_shards"
 
   # --- Spatial grid parameters ---
   grid_size:   32    # pixels per row/col in each sub-tile (32×32 = 1024 pixels/shard)
@@ -182,7 +180,7 @@ gee:
 # -----------------------------------------------------------------------------
 region:
   # Path to district shapefile (EPSG:4326)
-  vector:           "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/shape_files/AP/AP.shp"
+  vector:           "/home/praneeth/data/deployment/media/GeoAI/Embeddings/shape_files/AP/AP.shp"
   district_column:  "district_n"   # column in shapefile with district names
   tiles_per_district: 12           # number of 0.06° tiles drawn per district
   min_tile_overlap: 0.6            # minimum fraction of tile inside district boundary
@@ -193,9 +191,9 @@ region:
 # SDP data prep — same as GEE_SDP_KD (used by data_prep/prepare_sdp_geotiff.py)
 # -----------------------------------------------------------------------------
 sdp:
-  india_root:       "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India"
+  india_root:       "/home/praneeth/data/deployment/media/GeoAI/Embeddings/India"
   districts_config: "configs/districts.json"
-  out_dir:          "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/outputV3/npz_shards"
+  out_dir:          "/home/praneeth/data/deployment/media/GeoAI/Embeddings/results/outputV3/npz_shards"
   sub_tile_px:      64
   skip_era5_srtm:   false
   api_fail_threshold: 20
@@ -206,4 +204,4 @@ sdp:
 # Shared API cache — ERA5 and SRTM (same as GEE_SDP_KD)
 # -----------------------------------------------------------------------------
 cache:
-  dir: "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/shared_cache"
+  dir: "/home/praneeth/data/deployment/media/GeoAI/Embeddings/shared_cache"
