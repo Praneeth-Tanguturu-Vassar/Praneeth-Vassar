@@ -48,19 +48,23 @@ paths:
 
   # Machine-specific root containing India/AP/Nandyal/Sentinel2, etc.
   # Change this path when running on agri-cluster.
-  india_root:  "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India"
+  # Both drives are searched for S1/S2 input data (priority order: drive[0] first).
+  # Granules unique to drive[1] are added; duplicates use drive[0]'s copy.
+  india_roots:
+    - /media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India
+    - /media/vassarml/Data/GeoAI/Ruman/Embeddings/India
 
   # Base dir for per-year SDP shards.
   # Layout written by prepare_multi_year.py:
   #   {out_dir}/{year}_kh/{district}/sdp_shards/{stem}.npz
-  out_dir:     "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/seasonal_kharif/sdp_shards"
+  out_dir:     "/media/vassarml/Data/GeoAI/Ruman/Embeddings/results/seasonal_kharif/sdp_shards"
 
   # Merged shards (all years combined, stems renamed with _{year}kh suffix).
   # Written by merge_shards.py; read by finetune.py.
-  merged_dir:  "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/seasonal_kharif/merged_shards"
+  merged_dir:  "/media/vassarml/Data/GeoAI/Ruman/Embeddings/results/seasonal_kharif/merged_shards"
 
   # Training outputs (checkpoints, logs)
-  run_dir:     "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/seasonal_kharif/runs/kharif_ft_v1"
+  run_dir:     "/media/vassarml/Data/GeoAI/Ruman/Embeddings/results/seasonal_kharif/runs/kharif_ft_v1"
 
   # Shared ERA5 / SRTM cache (same as KD pipeline — reuse existing warm cache)
   cache_dir:   "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/shared_cache"
@@ -77,13 +81,13 @@ districts:
   entries:
     - name:       "Nandyal"
       enabled:    true
-      max_shards: 1000
+      max_shards: 150
     - name:       "Tirupati"
       enabled:    false
       max_shards: 300
     - name:       "Ananthapuramu"
       enabled:    true
-      max_shards: 1000
+      max_shards: 150
     - name:       "Prakasam"
       enabled:    false
       max_shards: 300

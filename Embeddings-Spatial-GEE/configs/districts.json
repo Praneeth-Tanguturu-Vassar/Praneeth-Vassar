@@ -1,0 +1,23 @@
+{
+  "_comment": "AP district configuration for multi-district KD training.",
+  "_usage": "Set sdp.india_root in kd_sdp.yaml to the machine-specific base path.",
+  "_paths": "s2_root = india_root/state/district_name/s2_subfolder",
+  "_note": "enabled:false = manually skip. Temporal coverage check auto-filters districts with incomplete data.",
+
+  "state": "AP",
+  "s2_subfolder": "Sentinel2",
+  "s1_subfolder": "SENTINEL1",
+
+  "districts": [
+    { "name": "Nandyal",                   "enabled": true,  "max_shards": 500, "worldcover": null },
+    { "name": "Tirupati",                  "enabled": true,  "max_shards": 500, "worldcover": null },
+    { "name": "Ananthapuramu",             "enabled": true,  "max_shards": 500, "worldcover": null },
+    { "name": "Prakasam",                  "enabled": true,  "max_shards": 500, "worldcover": null },
+    { "name": "West_Godavari",             "enabled": true,  "max_shards": 500, "worldcover": null },
+    { "name": "Y_S_R_",                    "enabled": true,  "max_shards": 500, "worldcover": null },
+    { "name": "Sri_Potti_Sriramulu_Nellore","enabled": true, "max_shards": 500, "worldcover": null },
+    { "name": "Sri_Sathya_Sai",            "enabled": true,  "max_shards": 500, "worldcover": null },
+    { "name": "Alluri_Sitharama_Raju",     "enabled": true,  "max_shards": 500, "worldcover": null },
+    { "name": "Polavaram",                 "enabled": true,  "max_shards": 500, "worldcover": null }
+  ]
+}

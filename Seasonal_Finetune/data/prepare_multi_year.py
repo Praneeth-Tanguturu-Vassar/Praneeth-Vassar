@@ -77,8 +77,10 @@ def _build_temp_configs(cfg: dict, year: int, out_dir: str, tmp_dir: Path) -> st
     dist_json_path.write_text(json.dumps(dist_json, indent=2))
 
     # --- Build kd_sdp.yaml style config ---
+    # Support both india_roots (list, preferred) and india_root (single path, legacy).
+    _india_roots = paths.get("india_roots") or [paths["india_root"]]
     sdp_section = {
-        "india_root":        paths["india_root"],
+        "india_roots":       _india_roots,
         "districts_config":  str(dist_json_path),
         "out_dir":           out_dir,
         "sub_tile_px":       int(sdp.get("sub_tile_px", 64)),

@@ -211,6 +211,43 @@ def _scan_s1_sdp_layout(
     return out
 
 
+def scan_s1_dir_multi(
+    s1_roots: List[str],
+    start_date: dt.date,
+    end_date: dt.date,
+) -> List[Tuple[str, Dict[str, str]]]:
+    """
+    Scan multiple S1 root directories and merge into one list.
+
+    Roots are searched in priority order (index 0 first).  Products are
+    deduplicated by (date_str, granule_directory_name) — when the same
+    granule appears on more than one drive the copy from the lower-index
+    root is kept.  Granules unique to a later root are added, so scenes
+    spread across two drives are both included.
+
+    Args:
+        s1_roots   List of S1 root paths in priority order.
+        start_date / end_date  Passed through to scan_s1_dir.
+
+    Returns:
+        Deduplicated [(date_str, {VV: path, VH: path})] sorted by date.
+    """
+    seen: Dict[Tuple[str, str], Dict[str, str]] = {}  # (date_str, granule) → pols
+    for root in s1_roots:
+        partial = scan_s1_dir(root, start_date, end_date)
+        for date_str, pols in partial:
+            granule_key = Path(pols["VV"]).parent.name
+            key = (date_str, granule_key)
+            if key not in seen:   # priority: first root wins
+                seen[key] = pols
+    out = [(date_str, pols) for (date_str, _gk), pols in sorted(seen.items())]
+    n_days  = len(set(d for d, _ in out))
+    n_prods = len(out)
+    print(f"  [S1] Multi-root merged → {n_days} unique dates, {n_prods} products "
+          f"(across {len(s1_roots)} root(s))")
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Boxcar smoothing in linear power
 # ---------------------------------------------------------------------------

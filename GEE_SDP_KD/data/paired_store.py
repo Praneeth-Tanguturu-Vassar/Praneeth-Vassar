@@ -97,7 +97,7 @@ def scan_matched_stems(sdp_dir: str, gee_dir: str,
             _gee_files = list(gee_root.rglob("*.npz"))
 
     gee_stems = {p.stem for p in _gee_files}
-    matched = sorted(p.stem for p in _sdp_files if p.stem in gee_stems)
+    matched = sorted(set(p.stem for p in _sdp_files if p.stem in gee_stems))
     if max_shards is not None:
         matched = matched[:max_shards]
     return matched

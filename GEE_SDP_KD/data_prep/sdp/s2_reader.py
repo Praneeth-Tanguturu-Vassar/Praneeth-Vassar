@@ -169,6 +169,41 @@ def scan_s2_dir(
     return idx
 
 
+def scan_s2_dir_multi(
+    s2_roots: List[str],
+    start_date: dt.date,
+    end_date: dt.date,
+) -> Dict[str, Dict[str, Dict[str, str]]]:
+    """
+    Scan multiple S2 root directories and merge into one index.
+
+    Roots are searched in priority order (index 0 first).  When the same
+    granule key appears on more than one drive the copy from the lower-index
+    root is kept — no duplicate compositing.  Granules unique to a later root
+    are added, so scenes spread across two drives are both included.
+
+    Args:
+        s2_roots   List of S2 root paths in priority order.
+        start_date / end_date  Passed through to scan_s2_dir.
+
+    Returns:
+        Merged {date_str: {granule_key: {band_name: path}}} index.
+    """
+    merged: Dict[str, Dict[str, Dict[str, str]]] = {}
+    for root in s2_roots:
+        partial = scan_s2_dir(root, start_date, end_date)
+        for date_str, prods in partial.items():
+            existing = merged.setdefault(date_str, {})
+            for granule_key, bands in prods.items():
+                if granule_key not in existing:   # priority: first root wins
+                    existing[granule_key] = bands
+    n_dates = len(merged)
+    n_prods = sum(len(v) for v in merged.values())
+    print(f"  [S2] Multi-root merged → {n_dates} unique dates, {n_prods} products "
+          f"(across {len(s2_roots)} root(s))")
+    return merged
+
+
 # ---------------------------------------------------------------------------
 # Dekad compositor
 # ---------------------------------------------------------------------------

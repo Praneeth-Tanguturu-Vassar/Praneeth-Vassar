@@ -86,8 +86,8 @@ except ImportError:
 from data_prep.apis.era5 import Era5Land
 from data_prep.apis.srtm import Terrain
 from data_prep.sdp.file_io import close_all, read_to_grid as _read_wc
-from data_prep.sdp.s2_reader import scan_s2_dir, s2_dekad_composite, S2_BANDS
-from data_prep.sdp.s1_reader import scan_s1_dir, s1_dekad_composite
+from data_prep.sdp.s2_reader import scan_s2_dir, scan_s2_dir_multi, s2_dekad_composite, S2_BANDS
+from data_prep.sdp.s1_reader import scan_s1_dir, scan_s1_dir_multi, s1_dekad_composite
 try:
     from utils.drives import load_drives
     print("  [OK] utils.drives")
@@ -178,10 +178,12 @@ if _drives:
 # ---------------------------------------------------------------------------
 _dc_path_raw = sdp_cfg.get("districts_config")
 _india_root  = sdp_cfg.get("india_root")
+# Dual-drive: prefer india_roots list; fall back to single india_root for backward compat.
+_india_roots: list = sdp_cfg.get("india_roots") or ([_india_root] if _india_root else [])
 
-district_entries: list = []   # list of dicts: name, s2_root, s1_root, worldcover, max_shards
+district_entries: list = []   # list of dicts: name, s2_roots, s1_roots, worldcover, max_shards
 
-if _dc_path_raw and _india_root:
+if _dc_path_raw and _india_roots:
     _dc_path = Path(_dc_path_raw)
     if not _dc_path.is_absolute():
         _dc_path = Path(_PROJECT_ROOT) / _dc_path   # relative to project root
@@ -191,20 +193,28 @@ if _dc_path_raw and _india_root:
     with open(_dc_path) as _fh:
         _dc = _json.load(_fh)
 
-    _state      = _dc.get("state", "AP")
-    _s2_sub     = _dc.get("s2_subfolder", "Sentinel2")
-    _s1_sub     = _dc.get("s1_subfolder", "SENTINEL1")
-    _state_root = Path(_india_root) / _state
+    _state  = _dc.get("state", "AP")
+    _s2_sub = _dc.get("s2_subfolder", "Sentinel2")
+    _s1_sub = _dc.get("s1_subfolder", "SENTINEL1")
 
     _wc_yaml = sdp_cfg.get("worldcover_path")  # YAML fallback WorldCover
 
     for _d in _dc["districts"]:
         if not _d.get("enabled", True):
             continue
-        _s2 = _state_root / _d["name"] / _s2_sub
-        _s1 = _state_root / _d["name"] / _s1_sub
-        if not _s2.exists():
-            print(f"  [WARN] Sentinel2 not found for {_d['name']}: {_s2} — skipping")
+        # Collect s2_roots / s1_roots from all configured drives (priority order preserved).
+        _s2_roots: List[str] = []
+        _s1_roots: List[str] = []
+        for _ir in _india_roots:
+            _sr = Path(_ir) / _state
+            _s2 = _sr / _d["name"] / _s2_sub
+            _s1 = _sr / _d["name"] / _s1_sub
+            if _s2.exists():
+                _s2_roots.append(str(_s2))
+            if _s1.exists():
+                _s1_roots.append(str(_s1))
+        if not _s2_roots:
+            print(f"  [WARN] Sentinel2 not found for {_d['name']} on any configured drive — skipping")
             continue
         # WorldCover: per-district > YAML fallback > None (NDVI quartile)
         _wc_raw = _d.get("worldcover") or _wc_yaml
@@ -216,8 +226,8 @@ if _dc_path_raw and _india_root:
                 _wc = None
         district_entries.append(dict(
             name       = _d["name"],
-            s2_root    = str(_s2),
-            s1_root    = str(_s1) if _s1.exists() else None,
+            s2_roots   = _s2_roots,
+            s1_roots   = _s1_roots,
             worldcover = _wc,
             max_shards = _d.get("max_shards", 150),
         ))
@@ -232,7 +242,9 @@ if _dc_path_raw and _india_root:
     print(f"  {'District':<40}  S2  S1")
     print(f"  {'-'*40}  --  --")
     for _e in district_entries:
-        print(f"    {_e['name']:<40}  ✓   {'✓' if _e['s1_root'] else '✗'}")
+        _s2_n = len(_e["s2_roots"])
+        _s1_n = len(_e["s1_roots"])
+        print(f"    {_e['name']:<40}  ✓({_s2_n}dr)  {'✓' if _s1_n else '✗'}({_s1_n}dr)")
 
 else:
     # Single-district fallback (backward compatible)
@@ -241,7 +253,7 @@ else:
     district = sdp_cfg.get("district", "unknown")
     if not s2_root:
         raise ValueError(
-            "No s2 source configured. Either set sdp.india_root + sdp.districts_config "
+            "No s2 source configured. Either set sdp.india_roots + sdp.districts_config "
             "(multi-district) or sdp.s2_root (single-district) in the config."
         )
     if not s1_root:
@@ -257,16 +269,16 @@ else:
 
     district_entries.append(dict(
         name       = district,
-        s2_root    = s2_root,
-        s1_root    = s1_root,
+        s2_roots   = [s2_root] if s2_root else [],
+        s1_roots   = [s1_root] if s1_root else [],
         worldcover = _wc,
         max_shards = None,   # use MAX_SHARDS from CLI / mode
     ))
     print(f"  Mode          : SINGLE-DISTRICT ({district})")
 
 # Convenience aliases used by legacy code paths further down
-s2_root        = district_entries[0]["s2_root"]
-s1_root        = district_entries[0]["s1_root"]
+s2_root        = district_entries[0]["s2_roots"][0] if district_entries[0]["s2_roots"] else None
+s1_root        = district_entries[0]["s1_roots"][0] if district_entries[0]["s1_roots"] else None
 district       = "+".join(e["name"] for e in district_entries)
 worldcover_path = district_entries[0]["worldcover"]   # printed in Section 3 summary
 
@@ -343,19 +355,21 @@ for _entry in district_entries:
     _dname = _entry["name"]
     print(f"\n  Scanning {_dname} ...")
 
-    print(f"    S2: {_entry['s2_root']}")
-    _partial_s2 = scan_s2_dir(_entry["s2_root"], scan_start, scan_end)
+    for _r in _entry["s2_roots"]:
+        print(f"    S2: {_r}")
+    _partial_s2 = scan_s2_dir_multi(_entry["s2_roots"], scan_start, scan_end)
     for _date, _prods in _partial_s2.items():
         s2_idx.setdefault(_date, {}).update(_prods)
         for _gkey in _prods:
             granule_to_district[_gkey] = _dname
 
-    if _entry["s1_root"]:
-        print(f"    S1: {_entry['s1_root']}")
-        _partial_s1 = scan_s1_dir(_entry["s1_root"], scan_start, scan_end)
+    if _entry["s1_roots"]:
+        for _r in _entry["s1_roots"]:
+            print(f"    S1: {_r}")
+        _partial_s1 = scan_s1_dir_multi(_entry["s1_roots"], scan_start, scan_end)
         s1_idx.extend(_partial_s1)
     else:
-        print(f"    S1: (not set) — S1 bands will be NaN for {_dname}")
+        print(f"    S1: (not found on any drive) — S1 bands will be NaN for {_dname}")
 
 n_s2_dates = len(s2_idx)
 n_s1_dates = len(set(d for d, _ in s1_idx))
@@ -1149,8 +1163,8 @@ print("=" * 70)
 
 shard_paths = sorted(out_dir.glob("*/sdp_shards/*.npz"))
 print(f"  Config            : {args.config}")
-print(f"  S2 root           : {s2_root}")
-print(f"  S1 root           : {s1_root or '(not set)'}")
+print(f"  S2 roots          : {district_entries[0]['s2_roots']}")
+print(f"  S1 roots          : {district_entries[0]['s1_roots'] or '(not found on any drive)'}")
 print(f"  Tiles planned     : {len(TilePlan)}")
 print(f"  Shards in output  : {len(shard_paths)}")
 print(f"  Output dir        : {out_dir}")

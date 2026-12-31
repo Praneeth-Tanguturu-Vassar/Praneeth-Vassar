@@ -10,7 +10,8 @@
         "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India",
         "/media/vassarml/Data/GeoAI/Ruman/Embeddings/India"
     ],
-    "min_free_gb": 50,
+    "min_free_gb":   50,
+    "cache_subdir":  "shared_cache",
 
     "base_config": {
         "weights_path":        "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/outputV4/runs/kd_ap_v1/checkpoints/sdp_best_e0069.pt",

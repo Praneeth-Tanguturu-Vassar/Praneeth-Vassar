@@ -1,0 +1,209 @@
+# =============================================================================
+# spatial.yaml — Spatial NATTEN Training Configuration
+# Frozen Rajesh Encoder  →  NATTENSpatial  →  Decoder
+# =============================================================================
+# Pipeline:
+#   1. Load Rajesh's pretrained encoder (frozen — no updates).
+#   2. Train NATTENSpatial module to mix information across neighboring pixels.
+#      Uses Neighborhood Attention (K=7) via the NATTEN library.
+#   3. Fine-tune decoder to read NATTEN's refined tokens.
+#   4. Loss: MAE + Barlow Twins + curve  (NO KD — encoder IS Rajesh's model).
+# =============================================================================
+
+
+# -----------------------------------------------------------------------------
+# Dual-drive (same as GEE_SDP_KD)
+# -----------------------------------------------------------------------------
+drives:
+  roots:
+    - /media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings
+    - /media/vassarml/Data/GeoAI/Ruman/Embeddings
+  min_free_gb: 30
+
+
+# -----------------------------------------------------------------------------
+# Paths
+# -----------------------------------------------------------------------------
+paths:
+  # Rajesh's pretrained encoder + decoder weights.
+  # Taken directly from GEE_SDP_KD config (paths.teacher_checkpoint).
+  encoder_weights: "/media/vassarml/HDD/Praneeth/Weights/best.pt"
+
+  # Spatial 32×32 grid shards produced by gee_extract_spatial.py.
+  # Layout (FLAT): {sdp_data_dir}/{tile_id}_r{row:02d}_c{col:02d}.npz
+  #   district name is embedded in tile_id, e.g. Nandyal__x+07714567_y+0151234_r00_c00.npz
+  sdp_data_dir: "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/spatial/npz_shards"
+
+  # Where training outputs (checkpoints, logs) are saved.
+  run_dir: "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/spatial/runs/natten_v1"
+
+
+# -----------------------------------------------------------------------------
+# Spatial attention — pluggable method selection
+# Change only `type` to switch methods; each method reads its own sub-block.
+# -----------------------------------------------------------------------------
+spatial:
+  type: "natten"     # "natten" | "swin" | any registered method
+
+  sub_tile_px: 32    # each NPZ shard is a 32×32 spatial window — matches gee.grid_size
+
+  # --- Swin hyper-parameters (used only when type: "swin") -----------------
+  swin:
+    window:         8     # attention window size in pixels (8×8; block 2 shifts by 4)
+    dim:            64    # internal dimension (projects 128 → 64 → 128)
+    heads:          4     # attention heads inside each WindowBlock
+    token_chunk:    96    # token positions processed per pass (reduce if OOM)
+    use_checkpoint: true  # gradient checkpointing during training
+
+  # --- NATTEN hyper-parameters (used only when type: "natten") -------------
+  natten:
+    neighborhood:   7     # K — each pixel attends to K×K neighbors (must be odd)
+    dim:            64    # internal dimension (projects 128 → 64 → 128)
+    heads:          4     # attention heads
+    token_chunk:    96    # token positions processed per pass (reduce if OOM)
+    use_checkpoint: true  # gradient checkpointing during training
+
+
+# -----------------------------------------------------------------------------
+# SSL window config — IDENTICAL to GEE_SDP_KD (Rajesh's exact values).
+# Controls variable-length sequence sampling and two-view masking.
+# -----------------------------------------------------------------------------
+ssl_window:
+  # Variable window lengths — matches Rajesh's teacher training (ssl_ap.yaml).
+  # Each training step randomly picks L months (weighted).
+  # Trains the model on 1–12 month windows: kharif, rabi, and full-year.
+  lengths: [1, 2, 3, 4, 6, 9, 12]    # window sizes in months
+  weights: [1, 1, 2, 1, 2, 1,  1]    # 3-month and 6-month sampled 2× more (Rajesh)
+
+  mask_ratio:        0.75    # fraction of observed tokens hidden per view
+  strategy_probs:    [0.2, 0.2, 0.2, 0.2, 0.2]   # random / channel_groups / contiguous / timesteps / optical_blackout
+  view_keep_optical: [0.4, 1.0]    # fraction of optical timesteps kept per view
+  view_keep_radar:   [0.5, 1.0]    # fraction of radar timesteps kept per view
+  p_view_no_dw:      0.5           # fraction of pixels with DW blanked (Rajesh's design)
+
+
+# -----------------------------------------------------------------------------
+# Loss weights — NO KD loss (encoder is already Rajesh's model)
+# -----------------------------------------------------------------------------
+loss_weights:
+  mae:   1.0    # MAE reconstruction loss weight
+  bt:    0.5    # Barlow Twins loss weight
+  curve: 0.2    # phenology curve loss weight
+
+
+# -----------------------------------------------------------------------------
+# Training
+# -----------------------------------------------------------------------------
+training:
+  seed:                42
+  device:              "cuda:0"
+  epochs:              500
+  early_stop_patience: 35        # stop if val loss does not improve for 35 epochs
+  num_workers:         8         # parallel data-loading workers
+  chunk:               64        # pixels processed at once inside encoder/decoder
+  max_sequence_length: 72        # max timesteps — matches Rajesh's checkpoint (24 months × 3 dekads)
+  warmup_frac:         0.05      # fraction of total epochs used for LR warmup
+
+
+# -----------------------------------------------------------------------------
+# Optimizer (AdamW — same settings as GEE_SDP_KD)
+# -----------------------------------------------------------------------------
+optimizer:
+  lr:             0.0005         # NATTEN + proj + curve head
+  decoder_lr:     0.00025        # decoder fine-tuning (half the main LR)
+  weight_decay:   0.05
+  betas:          [0.9, 0.95]
+  clip_grad_norm: 1.0
+
+
+# -----------------------------------------------------------------------------
+# Checkpoint saving
+# -----------------------------------------------------------------------------
+checkpointing:
+  save_every:  5     # save a periodic snapshot every N epochs
+  keep_last:   3     # keep only the last N periodic snapshots
+
+
+# -----------------------------------------------------------------------------
+# Logging
+# -----------------------------------------------------------------------------
+logging:
+  print_every: 10    # print batch-level metrics every N steps
+
+
+# -----------------------------------------------------------------------------
+# GEE extraction — used by gee_extract_spatial.py (standalone spatial grids)
+#
+# Strategy: each 0.06° Rajesh tile → 10×10 sub-tiles of 0.006° each (~640 m)
+#           each sub-tile → 32×32 regular lat/lon grid = 1024 pixels/shard
+#           pixel spacing ~20 m → NATTEN 7×7 covers 140 m (one Indian field)
+#           32×32 = ~2.4 MB GEE response (safe; 64×64 = 9.5 MB, at API limit)
+# -----------------------------------------------------------------------------
+gee:
+  project:     "mh-classification-embeddingsv2"
+
+  # Where spatial shards are saved (FLAT — no sub-folders)
+  # Layout: {out_dir}/{tile_id}_r{row:02d}_c{col:02d}.npz
+  out_dir:     "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/spatial/npz_shards"
+
+  # --- Spatial grid parameters ---
+  grid_size:   32    # pixels per row/col in each sub-tile (32×32 = 1024 pixels/shard)
+  sub_tiles:   10    # divide each 0.06° tile into sub_tiles×sub_tiles = 100 sub-tiles
+
+  # --- Time range ---
+  crop_years:  [2025]    # list of years to extract; add more for more data
+  start_month: 6         # June (Kharif start in Andhra Pradesh)
+  n_months:    12        # 12 months → T = 36 timesteps (3 dekads × 12)
+
+  # --- Cloud / compositing ---
+  cs_threshold:          0.6     # Cloud Score+ threshold (≥0.6 = ≤40% cloud)
+  compositing:           "dekad" # tile-independent (seam-free across sub-tiles)
+  passes_per_month:      3       # 3 dekads per month (matches max_sequence_length=72)
+  s1_window_days:        5       # S1 median over ±5 days around S2 date
+  dw_window_days:        5       # Dynamic World mosaic over ±5 days
+  s1_fallback_dates:     true    # keep SAR even when S2 is missing (Kharif monsoon)
+  dedupe_same_day:       true    # skip duplicate S2 scenes from overlapping MGRS tiles
+  same_points_across_years: true # same 32×32 grid per sub-tile across all crop_years
+
+  # --- Resampling ---
+  era5_bilinear:  true   # bilinear resample ERA5 (avoids 11 km block artefacts)
+  srtm_bilinear:  true   # bilinear resample SRTM (avoids 30 m stair-step artefacts)
+
+  # --- GEE compute parameters ---
+  workers:    4      # parallel GEE API requests (increase if quota allows)
+  seed:       42     # random seed for tile placement
+  scale:      10.0   # sampling scale in metres (Sentinel-2 native resolution)
+  tile_scale: 4      # GEE tileScale for sampleRegions (reduces memory errors)
+
+
+# -----------------------------------------------------------------------------
+# Region / AOI — Andhra Pradesh district shapefile
+# Used by gee_extract_spatial.py to plan tile locations per district.
+# -----------------------------------------------------------------------------
+region:
+  # Path to district shapefile (EPSG:4326)
+  vector:           "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/shape_files/AP/AP.shp"
+  district_column:  "district_n"   # column in shapefile with district names
+  tiles_per_district: 12           # number of 0.06° tiles drawn per district
+  min_tile_overlap: 0.6            # minimum fraction of tile inside district boundary
+  districts:        null           # null = all districts; or list e.g. ["Nandyal"]
+
+
+# -----------------------------------------------------------------------------
+# SDP data prep — same as GEE_SDP_KD (used by data_prep/prepare_sdp_geotiff.py)
+# -----------------------------------------------------------------------------
+sdp:
+  india_root:       "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/India"
+  districts_config: "configs/districts.json"
+  out_dir:          "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/results/outputV3/npz_shards"
+  sub_tile_px:      64
+  skip_era5_srtm:   false
+  api_fail_threshold: 20
+  api_retry_rounds:   3
+
+
+# -----------------------------------------------------------------------------
+# Shared API cache — ERA5 and SRTM (same as GEE_SDP_KD)
+# -----------------------------------------------------------------------------
+cache:
+  dir: "/media/vassarml/Expansion_1/GeoAI/Ruman/Embeddings/shared_cache"
