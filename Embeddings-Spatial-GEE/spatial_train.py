@@ -31,9 +31,13 @@ import argparse
 import datetime as _dt
 import json
 import math
+import os
 import shutil
 import time
 from pathlib import Path
+
+# Reduce CUDA memory fragmentation — set before any CUDA allocation
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import numpy as np
 import torch
@@ -67,6 +71,40 @@ def log_section(title: str):
     log(f"\n{SEP}")
     log(f"  {title}")
     log(SEP)
+
+
+# ---------------------------------------------------------------------------
+# GPU memory guard — wait until enough VRAM is free
+# ---------------------------------------------------------------------------
+def wait_for_gpu_memory(required_gb: float, device: torch.device,
+                        poll_interval: float = 3.0, timeout: float = 120.0):
+    """
+    Block until at least `required_gb` of free VRAM is available on `device`.
+
+    Uses torch.cuda.mem_get_info which reflects ALL processes on the GPU,
+    so it correctly detects when a co-located process is peaking.
+    After `timeout` seconds it logs a warning and proceeds anyway.
+    """
+    if device.type != "cuda":
+        return
+    dev_idx  = device.index if device.index is not None else 0
+    required = required_gb * (1024 ** 3)
+    deadline = time.time() + timeout
+    warned   = False
+    while True:
+        free, _ = torch.cuda.mem_get_info(dev_idx)
+        if free >= required:
+            return
+        if time.time() > deadline:
+            if warned:
+                log(f"  [GPU] timeout after {timeout:.0f}s — proceeding with "
+                    f"{free / 1024**3:.1f} GB free")
+            return
+        if not warned:
+            log(f"  [GPU wait] {free / 1024**3:.1f} GB free < {required_gb:.1f} GB needed "
+                f"— waiting for co-located process to release VRAM ...")
+            warned = True
+        time.sleep(poll_interval)
 
 
 # ---------------------------------------------------------------------------
@@ -373,7 +411,7 @@ def main():
     sub_tile_px = cfg["spatial"].get("sub_tile_px", 64)
     dataset = SpatialWindowDataset(cfg["paths"]["sdp_data_dir"], sub_tile_px)
 
-    val_n   = max(1, int(0.1 * len(dataset)))
+    val_n   = max(1, int(0.25 * len(dataset)))
     train_n = len(dataset) - val_n
     train_ds, val_ds = torch.utils.data.random_split(
         dataset, [train_n, val_n],
@@ -436,11 +474,12 @@ def main():
     elif args.resume:
         log(f"  [WARN] --resume set but no last.pt found in {ckpt_dir} — starting fresh")
 
-    patience    = tc["early_stop_patience"]
-    ssl_cfg     = cfg["ssl_window"]
-    print_every = cfg["logging"]["print_every"]
-    save_every  = cfg["checkpointing"]["save_every"]
-    keep_last   = cfg["checkpointing"]["keep_last"]
+    patience     = tc["early_stop_patience"]
+    ssl_cfg      = cfg["ssl_window"]
+    print_every  = cfg["logging"]["print_every"]
+    save_every   = cfg["checkpointing"]["save_every"]
+    keep_last    = cfg["checkpointing"]["keep_last"]
+    min_free_gb  = tc.get("min_free_gb", 2.0)
 
     # -------------------------------------------------------------------
     # Training loop
@@ -461,6 +500,7 @@ def main():
         t0 = time.time()
 
         for step, raw_batch in enumerate(train_loader):
+            wait_for_gpu_memory(min_free_gb, dev)
             batch = make_spatial_two_view(raw_batch, ssl_cfg, rng)
             loss, parts = forward_window(bb, spatial, proj, curve_head, batch, cfg, dev)
 
@@ -508,6 +548,7 @@ def main():
 
         with torch.no_grad():
             for raw_batch in val_loader:
+                wait_for_gpu_memory(min_free_gb, dev)
                 batch = make_spatial_two_view(raw_batch, ssl_cfg, val_rng)
                 loss, _ = forward_window(bb, spatial, proj, curve_head, batch, cfg, dev)
                 val_loss += loss.item()

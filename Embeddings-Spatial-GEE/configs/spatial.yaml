@@ -26,7 +26,7 @@ drives:
 paths:
   # Rajesh's pretrained encoder + decoder weights.
   # Taken directly from GEE_SDP_KD config (paths.teacher_checkpoint).
-  encoder_weights: "/home/praneeth/data/deployment/media/GeoAI/Embeddings/Weights/best.pt"
+  encoder_weights: "/home/praneeth/data/deployment/vassarml/weights/best.pt"
 
   # Spatial 32×32 grid shards produced by gee_extract_spatial.py.
   # Layout: {sdp_data_dir}/{district}/{year}/{tile_id}_r{row:02d}_c{col:02d}.npz
@@ -58,7 +58,7 @@ spatial:
     neighborhood:   7     # K — each pixel attends to K×K neighbors (must be odd)
     dim:            64    # internal dimension (projects 128 → 64 → 128)
     heads:          4     # attention heads
-    token_chunk:    96    # token positions processed per pass (reduce if OOM)
+    token_chunk:    64    # token positions processed per pass (reduce if OOM)
     use_checkpoint: true  # gradient checkpointing during training
 
 
@@ -97,10 +97,11 @@ training:
   device:              "cuda:0"
   epochs:              500
   early_stop_patience: 35        # stop if val loss does not improve for 35 epochs
-  num_workers:         8         # parallel data-loading workers
-  chunk:               64        # pixels processed at once inside encoder/decoder
+  num_workers:         4         # parallel data-loading workers (keep ≤ CPU cores / 2)
+  chunk:               32        # pixels processed at once inside encoder/decoder (reduce if OOM)
   max_sequence_length: 72        # max timesteps — matches Rajesh's checkpoint (24 months × 3 dekads)
   warmup_frac:         0.05      # fraction of total epochs used for LR warmup
+  min_free_gb:         3.0       # wait before forward pass until this much VRAM is free
 
 
 # -----------------------------------------------------------------------------
