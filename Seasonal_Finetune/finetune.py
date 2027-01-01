@@ -200,7 +200,8 @@ if not cfg_path.exists():
 with open(cfg_path) as f:
     C = yaml.safe_load(f)
 
-TR      = C["training"]
+TR             = C["training"]
+PIXEL_SUBSAMPLE = TR.get("pixel_subsample", None)   # pixels randomly kept per shard; None = keep all
 OPT     = C["optimizer"]
 CKP     = C["checkpointing"]
 LOG     = C["logging"]
@@ -260,7 +261,8 @@ np.random.seed(SEED)
 torch.manual_seed(SEED)
 if torch.cuda.is_available():
     torch.cuda.manual_seed_all(SEED)
-SSL_RNG = np.random.default_rng(SEED)
+SSL_RNG      = np.random.default_rng(SEED)
+_SUBSAMP_RNG = torch.Generator().manual_seed(SEED)   # torch RNG for pixel sub-sampling
 print(f"Seed {SEED} set for: random, numpy, torch, cuda, ssl_rng\n")
 
 
@@ -451,9 +453,12 @@ val_loader = DataLoader(
     collate_fn=sdp_collate_fn, num_workers=_nw, pin_memory=True,
     prefetch_factor=(2 if _nw > 0 else None),
 )
+_bs = TR.get("batch_size", 4)
 print(f"  Train batches : {len(train_loader)}")
 print(f"  Val batches   : {len(val_loader)}")
 print(f"  Num workers   : {_nw}")
+if PIXEL_SUBSAMPLE is not None:
+    print(f"  Pixel subsample : {PIXEL_SUBSAMPLE} px/shard  →  {_bs * PIXEL_SUBSAMPLE} px/step effective")
 print("SECTION 9: ✓ DataLoaders ready\n")
 
 
@@ -593,6 +598,14 @@ def _run_ssl_batch(batch: dict) -> tuple:
     Run one forward pass for all three SSL losses.
     Returns (loss, l_mae, l_bt, l_curve) as tensors.
     """
+    # Sub-sample pixels to control GPU memory (matches GEE_SDP_KD's ~256 px/batch).
+    # batch keys with pixel dim 0: x, band_mask, dw, latlon, months (and gee_* copies).
+    if PIXEL_SUBSAMPLE is not None:
+        N = batch["x"].shape[0]
+        if N > PIXEL_SUBSAMPLE:
+            idx = torch.randperm(N, generator=_SUBSAMP_RNG)[:PIXEL_SUBSAMPLE]
+            batch = {k: v[idx] for k, v in batch.items()}
+
     ssl    = make_two_view_batch(batch, SSL_CFG, SSL_RNG)
     latlon = ssl["latlon"].to(DEVICE)
     months = ssl["months"].to(DEVICE)

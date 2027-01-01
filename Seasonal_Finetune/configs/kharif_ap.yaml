@@ -136,7 +136,9 @@ training:
   device:              "cuda:0"
   epochs:              150
   early_stop_patience: 20
-  batch_size:          4    # = 4 shards × ~1024 px/shard = ~4096 pixels per batch
+  batch_size:          4    # shards per DataLoader batch
+  pixel_subsample:     64   # pixels randomly sampled from each shard before forward pass
+                            # effective pixels/step = batch_size × pixel_subsample = 256
   num_workers:         8
   # max_sequence_length: loaded from checkpoint (encoder.max_sequence_length).
   # The fine-tuned model processes 7-month (21 dekad) windows; the encoder
