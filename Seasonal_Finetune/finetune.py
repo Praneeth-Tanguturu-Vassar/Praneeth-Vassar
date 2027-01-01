@@ -124,10 +124,26 @@ from vge.ssl_heads import (Projector, CurveHead, barlow_twins, curve_loss, mae_l
 from student_model import StudentModel
 from data.two_view import make_two_view_batch
 
-# Seasonal_Finetune dataset
-sys.path.insert(0, str(_SF_ROOT))
-from data.sdp_dataset import SdpOnlyDataset, sdp_collate_fn, scan_sdp_stems
-from utils.drives import load_drives as _load_drives
+# Seasonal_Finetune dataset — use importlib to avoid 'data'/'utils' namespace
+# collision with GEE_SDP_KD/data/ and GEE_SDP_KD/utils/ which are already
+# cached in sys.modules from the imports above.
+import importlib.util as _ilu
+
+def _load_sf_module(name: str, rel_path: str):
+    spec = _ilu.spec_from_file_location(name, _SF_ROOT / rel_path)
+    mod  = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+_sdp_mod        = _load_sf_module("sdp_dataset",  "data/sdp_dataset.py")
+SdpOnlyDataset  = _sdp_mod.SdpOnlyDataset
+sdp_collate_fn  = _sdp_mod.sdp_collate_fn
+scan_sdp_stems  = _sdp_mod.scan_sdp_stems
+
+_drives_mod     = _load_sf_module("sf_drives",    "utils/drives.py")
+_load_drives    = _drives_mod.load_drives
+
+del _ilu, _load_sf_module, _sdp_mod, _drives_mod
 
 print("  [OK] GEE_SDP_KD modules (vge, ssl_heads, student_model, data.two_view)")
 print("  [OK] data.sdp_dataset (SdpOnlyDataset)")
