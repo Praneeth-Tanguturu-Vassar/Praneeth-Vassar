@@ -134,8 +134,8 @@ sdp:
 training:
   seed:                42
   device:              "cuda:0"
-  epochs:              150
-  early_stop_patience: 20
+  epochs:              500
+  early_stop_patience: 30
   batch_size:          4    # shards per DataLoader batch
   pixel_subsample:     64   # pixels randomly sampled from each shard before forward pass
                             # effective pixels/step = batch_size × pixel_subsample = 256
