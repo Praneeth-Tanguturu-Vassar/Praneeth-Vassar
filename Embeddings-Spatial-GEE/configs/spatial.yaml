@@ -102,7 +102,7 @@ training:
   max_sequence_length: 72        # max timesteps — matches Rajesh's checkpoint (24 months × 3 dekads)
   warmup_frac:         0.05      # fraction of total epochs used for LR warmup
   min_free_gb:         1.5       # wait before each EPOCH until this much VRAM is free
-  steps_per_epoch:     null      # null = all shards per epoch (recommended)
+  steps_per_epoch:     2000      # null = all shards; 2000 ≈ 1.1 hr/epoch (was 10 hr)
   accum_steps:         1         # gradient accumulation steps (1 = update after every shard)
 
 
