@@ -1,0 +1,86 @@
+# =============================================================================
+# spatial_embed.yaml — Spatial Embedding Generation Config
+# Frozen Rajesh Encoder  →  NATTEN Spatial Module  →  128-band GeoTIFF
+# =============================================================================
+#
+# Pipeline:
+#   1. Read GEE NPZ shards (32×32 spatial grids from gee_extract_spatial.py)
+#   2. Run frozen encoder (best.pt) → raw tokens per pixel
+#   3. Apply trained NATTEN spatial module → spatially-aware tokens
+#   4. Masked-mean pool → LayerNorm → L2-normalise → 128-d embedding per pixel
+#   5. Write one 128-band GeoTIFF per shard (same format as Embeddings_12102026)
+#
+# Usage:
+#   python Embeddings/run_spatial_embed_pipeline.py
+#   python Embeddings/run_spatial_embed_pipeline.py --districts Nandyal --year 2025
+# =============================================================================
+
+
+# -----------------------------------------------------------------------------
+# Model weights
+# -----------------------------------------------------------------------------
+weights:
+  # Rajesh's pretrained encoder (frozen — never updated during spatial training)
+  encoder: "/home/praneeth/data/deployment/vassarml/weights/best.pt"
+
+  # Trained NATTEN spatial module checkpoint (use latest spatial_best_e*.pt)
+  spatial: "/home/praneeth/data/deployment/media/GeoAI/Embeddings/results/spatial/runs/natten_v1/checkpoints/spatial_best_e0003.pt"
+
+
+# -----------------------------------------------------------------------------
+# Paths
+# -----------------------------------------------------------------------------
+paths:
+  # GEE NPZ shards — same dir as used during training
+  # Layout: {sdp_data_dir}/{district}/{year}/{tile_id}_r{row}_c{col}.npz
+  sdp_data_dir: "/home/praneeth/data/deployment/media/GeoAI/Embeddings/results/spatial/npz_shards"
+
+  # Output GeoTIFFs — mirrors spatial_infer.py output location (same run_dir/embeddings_tif/)
+  # Layout: {out_dir}/{district}/{year}/{tile_id}_r{row}_c{col}_spatial.tif
+  out_dir: "/home/praneeth/data/deployment/media/GeoAI/Embeddings/results/spatial/runs/natten_v1/embeddings_tif"
+
+  # Crop window dates — used in output folder and zip names alongside the year
+  # Format: YYYYMMDD  (e.g. June 2025 → May 2026 season)
+  start_date: "20250601"
+  end_date:   "20260531"
+
+  # S3 root prefix — zip is uploaded to:
+  #   s3://vaassarlabs/{s3_root}/{District}/{year}_{start_date}_{end_date}/
+  s3_root: "Embeddings_testing/Embeddings_Spatial/District"
+
+
+# -----------------------------------------------------------------------------
+# Spatial module — must exactly match training config (spatial.yaml)
+# -----------------------------------------------------------------------------
+spatial:
+  type: "natten"
+  sub_tile_px: 32          # must match training (each shard is 32×32 pixels)
+
+  natten:
+    neighborhood:   7      # K×K neighborhood per pixel
+    dim:            64     # internal projection dimension
+    heads:          4      # attention heads
+    token_chunk:    96     # tokens per pass (increased for inference — no gradient)
+    use_checkpoint: false  # disabled at inference (no backward pass needed)
+
+
+# -----------------------------------------------------------------------------
+# Encoder
+# -----------------------------------------------------------------------------
+encoder:
+  max_sequence_length: 72  # must match best.pt (24 months × 3 dekads)
+  chunk: 256               # pixels per encoder mini-batch (increase if VRAM allows)
+
+
+# -----------------------------------------------------------------------------
+# Output format
+# -----------------------------------------------------------------------------
+output:
+  dtype:     "int16"   # int8 | int16 | float32  (int16 = emb × 32767, matches Embeddings_12102026)
+  write_vrt: true      # build GDAL VRT mosaic per district × year (QGIS-ready)
+
+
+# -----------------------------------------------------------------------------
+# Compute
+# -----------------------------------------------------------------------------
+device: "cuda:0"
