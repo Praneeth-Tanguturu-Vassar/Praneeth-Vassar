@@ -165,8 +165,10 @@ ap = argparse.ArgumentParser(
 )
 ap.add_argument("--config",     default="configs/kharif_ap.yaml",
                 help="Path to kharif_ap.yaml  (default: configs/kharif_ap.yaml)")
-ap.add_argument("--resume",     action="store_true",
+ap.add_argument("--resume",      action="store_true",
                 help="Resume from the latest ft_last_e*.pt checkpoint")
+ap.add_argument("--resume-best", action="store_true",
+                help="Resume from the best ft_best_e*.pt checkpoint (useful after adding new data)")
 ap.add_argument("--epochs",     type=int, default=None,
                 help="Override training.epochs from config")
 ap.add_argument("--patience",   type=int, default=None,
@@ -179,10 +181,11 @@ ap.add_argument("--plan",       action="store_true",
                 help="Print dual-drive status and exit without training")
 args = ap.parse_args()
 
-print(f"  Config     : {args.config}")
-print(f"  Resume     : {args.resume}")
-print(f"  Checkpoint : {args.checkpoint or '(from config)'}")
-print(f"  Epochs     : {args.epochs or '(from config)'}")
+print(f"  Config       : {args.config}")
+print(f"  Resume       : {args.resume}")
+print(f"  Resume best  : {args.resume_best}")
+print(f"  Checkpoint   : {args.checkpoint or '(from config)'}")
+print(f"  Epochs       : {args.epochs or '(from config)'}")
 print("SECTION 2: ✓ Arguments parsed\n")
 
 
@@ -504,29 +507,50 @@ best_val_loss = float("inf")
 global_step   = 0
 no_improve    = 0
 
-if args.resume:
-    cands = sorted(ckpt_dir.glob("ft_last_e*.pt"))
-    if cands:
-        last_ckpt = cands[-1]
-        print(f"  Resuming from : {last_ckpt.name}")
-        ck = torch.load(last_ckpt, map_location="cpu", weights_only=False)
-        student.encoder.load_state_dict(ck["student"])
-        if "student_decoder" in ck:
-            student.decoder.load_state_dict(ck["student_decoder"])
-        if "projector"       in ck:
-            projector.load_state_dict(ck["projector"])
-        if "curve_head"      in ck:
-            curve_head.load_state_dict(ck["curve_head"])
-        optimizer.load_state_dict(ck["optimizer"])
-        start_epoch   = ck["epoch"] + 1
-        best_val_loss = ck.get("best_val_loss", float("inf"))
-        global_step   = ck.get("global_step", 0)
-        no_improve    = ck.get("no_improve_count", 0)
-        print(f"  Resumed epoch : {ck['epoch']} → continuing from {start_epoch}")
-        print(f"  Best val loss : {best_val_loss:.6f}")
-        print(f"  No-improve    : {no_improve}")
+# Determine which checkpoint to load
+_resume_ck   = None
+_resume_path = None
+
+if args.resume_best:
+    _cands = sorted(ckpt_dir.glob("ft_best_e*.pt"))
+    _resume_path = _cands[-1] if _cands else None
+    print(f"  --resume-best : looking for ft_best_e*.pt → {_resume_path.name if _resume_path else 'not found'}")
+elif args.resume:
+    _cands = sorted(ckpt_dir.glob("ft_last_e*.pt"))
+    _resume_path = _cands[-1] if _cands else None
+    print(f"  --resume      : looking for ft_last_e*.pt → {_resume_path.name if _resume_path else 'not found'}")
+
+if _resume_path is not None:
+    print(f"  Resuming from : {_resume_path.name}")
+    _resume_ck = torch.load(_resume_path, map_location="cpu", weights_only=False)
+    student.encoder.load_state_dict(_resume_ck["student"])
+    if "student_decoder" in _resume_ck:
+        student.decoder.load_state_dict(_resume_ck["student_decoder"])
+    if "projector"       in _resume_ck:
+        projector.load_state_dict(_resume_ck["projector"])
+    if "curve_head"      in _resume_ck:
+        curve_head.load_state_dict(_resume_ck["curve_head"])
+    # When resuming from best (new data added), reset optimizer + no_improve so
+    # the scheduler and early-stop restart cleanly from the new data distribution.
+    if args.resume_best:
+        print(f"  Optimizer     : reset (fresh start from best weights)")
+        no_improve = 0
     else:
-        print(f"  --resume set but no ft_last_e*.pt in {ckpt_dir} — starting fresh")
+        optimizer.load_state_dict(_resume_ck["optimizer"])
+        no_improve = _resume_ck.get("no_improve_count", 0)
+    start_epoch   = _resume_ck["epoch"] + 1
+    best_val_loss = _resume_ck.get("best_val_loss", float("inf"))
+    global_step   = _resume_ck.get("global_step", 0)
+    print(f"  Source epoch  : {_resume_ck['epoch']}  →  continuing from epoch {start_epoch}")
+    print(f"  Val loss      : {_resume_ck.get('val_loss', float('nan')):.6f}  "
+          f"(best so far: {best_val_loss:.6f})")
+    print(f"  No-improve    : {no_improve}")
+    if "config" in _resume_ck:
+        _ck_shards = _resume_ck["config"].get("training", {}).get("max_shards", "?")
+        print(f"  Checkpoint trained with max_shards={_ck_shards}  "
+              f"(current config: {TR.get('max_shards', '?')})")
+elif args.resume or args.resume_best:
+    print(f"  No checkpoint found in {ckpt_dir} — starting fresh")
 else:
     print(f"  Fresh training start (no --resume)")
 
@@ -570,19 +594,24 @@ def _eval_eff_rank(model, loader, device: str, max_px: int = 20000) -> dict:
     }
 
 
-def _save_checkpoint(path: str, epoch: int) -> str:
+def _save_checkpoint(path: str, epoch: int,
+                     train_loss: float = float("nan"),
+                     val_loss:   float = float("nan")) -> str:
     """Save checkpoint atomically. Returns the actual path written (may be on drive[1])."""
     out = {
-        "student":           student.encoder.state_dict(),
-        "student_decoder":   student.decoder.state_dict(),
-        "projector":         projector.state_dict(),
-        "curve_head":        curve_head.state_dict(),
-        "optimizer":         optimizer.state_dict(),
-        "epoch":             epoch,
+        "student":             student.encoder.state_dict(),
+        "student_decoder":     student.decoder.state_dict(),
+        "projector":           projector.state_dict(),
+        "curve_head":          curve_head.state_dict(),
+        "optimizer":           optimizer.state_dict(),
+        "epoch":               epoch,
+        "train_loss":          train_loss,
+        "val_loss":            val_loss,
+        "best_val_loss":       best_val_loss,
+        "global_step":         global_step,
+        "no_improve_count":    no_improve,
         "max_sequence_length": student.encoder.max_sequence_length,
-        "best_val_loss":     best_val_loss,
-        "global_step":       global_step,
-        "no_improve_count":  no_improve,
+        "config":              C,          # full config snapshot — useful after adding new data
     }
     _p = _Path(path)
     if _drives:
@@ -745,7 +774,8 @@ for epoch in range(start_epoch, TR["epochs"]):
         best_val_loss = val_loss
         no_improve    = 0
         # Save ft_best_e{NNN}.pt; remove old best files
-        best_path = _save_checkpoint(str(ckpt_dir / f"ft_best_e{epoch:04d}.pt"), epoch)
+        best_path = _save_checkpoint(str(ckpt_dir / f"ft_best_e{epoch:04d}.pt"), epoch,
+                                     train_loss=train_loss, val_loss=val_loss)
         for _old in _Path(best_path).parent.glob("ft_best_e*.pt"):
             if str(_old) != best_path:
                 _old.unlink(missing_ok=True)
@@ -753,13 +783,15 @@ for epoch in range(start_epoch, TR["epochs"]):
         no_improve += 1
 
     # Always write ft_last_e{NNN}.pt; remove previous last files
-    last_path = _save_checkpoint(str(ckpt_dir / f"ft_last_e{epoch:04d}.pt"), epoch)
+    last_path = _save_checkpoint(str(ckpt_dir / f"ft_last_e{epoch:04d}.pt"), epoch,
+                                 train_loss=train_loss, val_loss=val_loss)
     for _old in sorted(_Path(last_path).parent.glob("ft_last_e*.pt"))[:-1]:
         _old.unlink(missing_ok=True)
 
     # Periodic ft_epoch_{NNN}.pt
     if epoch % _save_every == 0:
-        per_path  = _save_checkpoint(str(ckpt_dir / f"ft_epoch_{epoch:04d}.pt"), epoch)
+        per_path  = _save_checkpoint(str(ckpt_dir / f"ft_epoch_{epoch:04d}.pt"), epoch,
+                                     train_loss=train_loss, val_loss=val_loss)
         _periodics = sorted(_Path(per_path).parent.glob("ft_epoch_*.pt"))
         for _old in _periodics[:-_keep_last]:
             _old.unlink(missing_ok=True)

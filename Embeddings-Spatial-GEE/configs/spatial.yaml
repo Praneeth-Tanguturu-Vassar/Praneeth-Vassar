@@ -101,7 +101,8 @@ training:
   chunk:               32        # pixels processed at once inside encoder/decoder (reduce if OOM)
   max_sequence_length: 72        # max timesteps — matches Rajesh's checkpoint (24 months × 3 dekads)
   warmup_frac:         0.05      # fraction of total epochs used for LR warmup
-  min_free_gb:         3.0       # wait before forward pass until this much VRAM is free
+  min_free_gb:         1.5       # wait before each EPOCH until this much VRAM is free
+  steps_per_epoch:     500       # max shards per epoch (null = all); keeps epochs short
 
 
 # -----------------------------------------------------------------------------
@@ -127,7 +128,7 @@ checkpointing:
 # Logging
 # -----------------------------------------------------------------------------
 logging:
-  print_every: 10    # print batch-level metrics every N steps
+  print_every: 50    # print batch-level metrics every N steps
 
 
 # -----------------------------------------------------------------------------

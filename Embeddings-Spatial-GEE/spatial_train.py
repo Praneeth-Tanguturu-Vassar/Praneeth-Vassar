@@ -34,6 +34,7 @@ import math
 import os
 import shutil
 import time
+from itertools import islice
 from pathlib import Path
 
 # Reduce CUDA memory fragmentation — set before any CUDA allocation
@@ -276,10 +277,17 @@ def main():
     ap.add_argument("--config", default="configs/spatial.yaml",
                     help="path to spatial.yaml")
     ap.add_argument("--resume", action="store_true",
-                    help="resume from last.pt in run_dir")
+                    help="resume from latest spatial_last_e*.pt checkpoint")
+    ap.add_argument("--resume-best", action="store_true",
+                    help="resume from latest spatial_best_e*.pt (useful after adding new data)")
+    ap.add_argument("--epochs", type=int, default=None,
+                    help="override training.epochs from config (useful for extending a run)")
     args = ap.parse_args()
 
     cfg    = yaml.safe_load(open(args.config))
+    # CLI --epochs overrides config (useful for extending runs with new data)
+    if args.epochs is not None:
+        cfg["training"]["epochs"] = args.epochs
     dev    = torch.device(cfg["training"]["device"]
                           if torch.cuda.is_available() else "cpu")
     torch.manual_seed(cfg["training"]["seed"])
@@ -325,7 +333,7 @@ def main():
     log(f"  text log        : {logs_dir / _log_fname}")
     log(f"  jsonl log       : {run_dir / 'train_log.jsonl'}")
     log(f"  device          : {dev}")
-    log(f"  resume          : {args.resume}")
+    log(f"  resume          : {'--resume-best' if args.resume_best else '--resume' if args.resume else 'no'}")
     log(SEP2)
     log(f"  encoder weights : {cfg['paths']['encoder_weights']}")
     log(f"  data dir        : {cfg['paths']['sdp_data_dir']}")
@@ -417,10 +425,13 @@ def main():
         dataset, [train_n, val_n],
         generator=torch.Generator().manual_seed(tc["seed"])
     )
+    _spe = tc.get("steps_per_epoch", None)
     log(f"  total shards : {len(dataset)}")
     log(f"  train shards : {train_n}  ({train_n / len(dataset) * 100:.0f}%)")
     log(f"  val shards   : {val_n}   ({val_n / len(dataset) * 100:.0f}%)")
     log(f"  window size  : {sub_tile_px}×{sub_tile_px} pixels per shard")
+    log(f"  steps/epoch  : {_spe if _spe else train_n}  "
+        f"{'(capped)' if _spe and _spe < train_n else '(all shards)'}")
 
     def collate_one(batch):
         return batch[0]
@@ -455,31 +466,59 @@ def main():
     start_epoch      = 0
     best_val_loss    = float("inf")
     patience_counter = 0
+    global_step      = 0
 
-    if args.resume and (ckpt_dir / "last.pt").exists():
-        log_section("RESUMING FROM CHECKPOINT")
-        ck = torch.load(ckpt_dir / "last.pt", map_location="cpu", weights_only=False)
-        spatial.load_state_dict(ck["spatial"])
-        proj.load_state_dict(ck["proj"])
-        curve_head.load_state_dict(ck["curve_head"])
-        bb.decoder.load_state_dict(ck["decoder"])
-        opt.load_state_dict(ck["optimizer"])
-        sched.load_state_dict(ck["scheduler"])
-        start_epoch      = ck["epoch"] + 1
-        best_val_loss    = ck["best_val_loss"]
-        patience_counter = ck["patience_counter"]
-        log(f"  resumed from  : epoch {start_epoch}")
-        log(f"  best val loss : {best_val_loss:.4f}")
-        log(f"  patience      : {patience_counter}/{tc['early_stop_patience']}")
-    elif args.resume:
-        log(f"  [WARN] --resume set but no last.pt found in {ckpt_dir} — starting fresh")
+    _resume_any = args.resume or args.resume_best
+    if _resume_any:
+        if args.resume_best:
+            _candidates = sorted(ckpt_dir.glob("spatial_best_e*.pt"))
+            _label = "best"
+        else:
+            _candidates = sorted(ckpt_dir.glob("spatial_last_e*.pt"))
+            _label = "last"
 
-    patience     = tc["early_stop_patience"]
-    ssl_cfg      = cfg["ssl_window"]
-    print_every  = cfg["logging"]["print_every"]
-    save_every   = cfg["checkpointing"]["save_every"]
-    keep_last    = cfg["checkpointing"]["keep_last"]
-    min_free_gb  = tc.get("min_free_gb", 2.0)
+        # Fallback: old fixed names (last.pt / best.pt) from before new naming scheme
+        if not _candidates:
+            _old_name = "best.pt" if args.resume_best else "last.pt"
+            if (ckpt_dir / _old_name).exists():
+                _candidates = [ckpt_dir / _old_name]
+                log(f"  [WARN] No spatial_{_label}_e*.pt found — falling back to {_old_name}")
+
+        if _candidates:
+            _ckpt_path = _candidates[-1]   # highest epoch number
+            log_section(f"RESUMING FROM {_label.upper()} CHECKPOINT")
+            log(f"  file : {_ckpt_path.name}")
+            ck = torch.load(_ckpt_path, map_location="cpu", weights_only=False)
+            spatial.load_state_dict(ck["spatial"])
+            proj.load_state_dict(ck["proj"])
+            curve_head.load_state_dict(ck["curve_head"])
+            bb.decoder.load_state_dict(ck["decoder"])
+            opt.load_state_dict(ck["optimizer"])
+            if "scheduler" in ck:
+                sched.load_state_dict(ck["scheduler"])
+            start_epoch      = ck["epoch"] + 1
+            best_val_loss    = ck.get("best_val_loss", float("inf"))
+            global_step      = ck.get("global_step", 0)
+            # When resuming from best, reset patience so training gets a fresh window
+            patience_counter = 0 if args.resume_best else ck.get("patience_counter", 0)
+            log(f"  resumed from epoch : {ck['epoch'] + 1}  →  continuing from epoch {start_epoch + 1}")
+            log(f"  best val loss      : {best_val_loss:.4f}")
+            log(f"  global step        : {global_step:,}")
+            log(f"  patience           : {patience_counter}/{tc['early_stop_patience']}"
+                + ("  [RESET — resume-best]" if args.resume_best else ""))
+            log(f"  total epochs       : {tc['epochs']}"
+                + (f"  [overridden via --epochs]" if args.epochs is not None else ""))
+        else:
+            log(f"  [WARN] --resume{'-best' if args.resume_best else ''} set but no "
+                f"spatial_{_label}_e*.pt found in {ckpt_dir} — starting fresh")
+
+    patience         = tc["early_stop_patience"]
+    ssl_cfg          = cfg["ssl_window"]
+    print_every      = cfg["logging"]["print_every"]
+    save_every       = cfg["checkpointing"]["save_every"]
+    keep_last        = cfg["checkpointing"]["keep_last"]
+    min_free_gb      = tc.get("min_free_gb", 1.5)
+    steps_per_epoch  = tc.get("steps_per_epoch", None)   # None = use all shards
 
     # -------------------------------------------------------------------
     # Training loop
@@ -493,14 +532,17 @@ def main():
     speed_checked = False
 
     for epoch in range(start_epoch, total_epochs):
+        # Wait once per epoch (not per step) — handles co-located process spikes
+        wait_for_gpu_memory(min_free_gb, dev)
+
         spatial.train(); proj.train(); curve_head.train(); bb.decoder.train()
         bb.encoder.eval()
 
-        train_loss = 0.0
+        train_loss  = 0.0
+        steps_taken = 0
         t0 = time.time()
 
-        for step, raw_batch in enumerate(train_loader):
-            wait_for_gpu_memory(min_free_gb, dev)
+        for step, raw_batch in enumerate(islice(train_loader, steps_per_epoch)):
             batch = make_spatial_two_view(raw_batch, ssl_cfg, rng)
             loss, parts = forward_window(bb, spatial, proj, curve_head, batch, cfg, dev)
 
@@ -512,13 +554,16 @@ def main():
                 oc["clip_grad_norm"],
             )
             opt.step()
-            train_loss += loss.item()
-            total_step += 1
+            train_loss  += loss.item()
+            steps_taken += 1
+            total_step  += 1
+            global_step += 1
 
             # Step-level log
+            epoch_steps = steps_per_epoch or len(train_ds)
             if (step + 1) % print_every == 0:
                 cur_lr = opt.param_groups[0]["lr"]
-                log(f"    [step {step + 1:5d}/{len(train_ds)}]  "
+                log(f"    [step {step + 1:5d}/{epoch_steps}]  "
                     f"loss={loss.item():.4f}  "
                     f"mae={parts['mae']:.4f}  "
                     f"bt={parts['bt']:.4f}  "
@@ -528,15 +573,15 @@ def main():
             # Speed estimate after first few steps (epoch 1 only)
             if not speed_checked and total_step == 10:
                 secs_per_step = (time.time() - t0) / 10
-                est_epoch_min = secs_per_step * len(train_ds) / 60
-                est_total_hrs = secs_per_step * len(train_ds) * total_epochs / 3600
+                est_epoch_min = secs_per_step * epoch_steps / 60
+                est_total_hrs = secs_per_step * epoch_steps * total_epochs / 3600
                 log(f"\n  [speed] ~{secs_per_step:.1f}s/step  "
-                    f"→ ~{est_epoch_min:.1f} min/epoch  "
+                    f"→ ~{est_epoch_min:.1f} min/epoch  ({epoch_steps} steps/epoch)"
                     f"→ ~{est_total_hrs:.1f} hrs for {total_epochs} epochs\n")
                 speed_checked = True
 
         sched.step()
-        avg_train = train_loss / max(1, len(train_ds))
+        avg_train = train_loss / max(1, steps_taken)
         cur_lr    = opt.param_groups[0]["lr"]
 
         # ---------------------------------------------------------------
@@ -546,13 +591,14 @@ def main():
         val_loss = 0.0
         val_rng  = np.random.default_rng(epoch + 9999)
 
+        val_steps_taken = 0
         with torch.no_grad():
-            for raw_batch in val_loader:
-                wait_for_gpu_memory(min_free_gb, dev)
+            for raw_batch in islice(val_loader, steps_per_epoch):
                 batch = make_spatial_two_view(raw_batch, ssl_cfg, val_rng)
                 loss, _ = forward_window(bb, spatial, proj, curve_head, batch, cfg, dev)
                 val_loss += loss.item()
-        avg_val = val_loss / max(1, len(val_ds))
+                val_steps_taken += 1
+        avg_val = val_loss / max(1, val_steps_taken)
 
         elapsed = (time.time() - t0) / 60.0
         note    = ""
@@ -565,19 +611,23 @@ def main():
             best_val_loss = avg_val
             patience_counter = 0
             note = f"BEST  (improved {delta:.4f})"
+            _best_name = f"spatial_best_e{epoch + 1:04d}.pt"
             torch.save(
                 {
-                    "spatial":       spatial.state_dict(),
-                    "proj":          proj.state_dict(),
-                    "curve_head":    curve_head.state_dict(),
-                    "decoder":       bb.decoder.state_dict(),
-                    "epoch":         epoch,
-                    "best_val_loss": best_val_loss,
-                    "config":        cfg,
+                    "spatial":            spatial.state_dict(),
+                    "proj":               proj.state_dict(),
+                    "curve_head":         curve_head.state_dict(),
+                    "decoder":            bb.decoder.state_dict(),
+                    "epoch":              epoch,
+                    "global_step":        global_step,
+                    "best_val_loss":      best_val_loss,
+                    "patience_counter":   patience_counter,
+                    "max_sequence_length": tc["max_sequence_length"],
+                    "config":             cfg,
                 },
-                ckpt_dir / "best.pt",
+                ckpt_dir / _best_name,
             )
-            log(f"  [checkpoint] best.pt saved  "
+            log(f"  [checkpoint] {_best_name} saved  "
                 f"(val={best_val_loss:.4f}  epoch={epoch + 1})")
         else:
             patience_counter += 1
@@ -610,33 +660,40 @@ def main():
         # ---------------------------------------------------------------
         # Resumable last checkpoint (every epoch)
         # ---------------------------------------------------------------
+        _last_name = f"spatial_last_e{epoch + 1:04d}.pt"
         torch.save(
             {
-                "spatial":          spatial.state_dict(),
-                "proj":             proj.state_dict(),
-                "curve_head":       curve_head.state_dict(),
-                "decoder":          bb.decoder.state_dict(),
-                "optimizer":        opt.state_dict(),
-                "scheduler":        sched.state_dict(),
-                "epoch":            epoch,
-                "best_val_loss":    best_val_loss,
-                "patience_counter": patience_counter,
-                "config":           cfg,
+                "spatial":             spatial.state_dict(),
+                "proj":                proj.state_dict(),
+                "curve_head":          curve_head.state_dict(),
+                "decoder":             bb.decoder.state_dict(),
+                "optimizer":           opt.state_dict(),
+                "scheduler":           sched.state_dict(),
+                "epoch":               epoch,
+                "global_step":         global_step,
+                "best_val_loss":       best_val_loss,
+                "patience_counter":    patience_counter,
+                "max_sequence_length": tc["max_sequence_length"],
+                "config":              cfg,
             },
-            ckpt_dir / "last.pt",
+            ckpt_dir / _last_name,
         )
+        # Keep only the latest last checkpoint — delete previous ones
+        for _old in sorted(ckpt_dir.glob("spatial_last_e*.pt"))[:-1]:
+            _old.unlink()
 
         # ---------------------------------------------------------------
         # Periodic snapshot
         # ---------------------------------------------------------------
         if (epoch + 1) % save_every == 0:
-            snap = ckpt_dir / f"epoch_{epoch + 1:04d}.pt"
+            snap = ckpt_dir / f"spatial_epoch_{epoch + 1:04d}.pt"
             torch.save({"spatial": spatial.state_dict(),
                         "decoder": bb.decoder.state_dict(),
-                        "epoch":   epoch, "val_loss": avg_val}, snap)
+                        "epoch":   epoch, "val_loss": avg_val,
+                        "global_step": global_step}, snap)
             log(f"  [checkpoint] snapshot saved  → checkpoints/{snap.name}")
             # Remove old snapshots beyond keep_last
-            snaps = sorted(ckpt_dir.glob("epoch_*.pt"))
+            snaps = sorted(ckpt_dir.glob("spatial_epoch_*.pt"))
             for old in snaps[:-keep_last]:
                 old.unlink()
 
@@ -659,15 +716,22 @@ def main():
     log_section("TRAINING COMPLETE")
     log(f"  total time      : {total_elapsed:.1f} min")
     log(f"  best val loss   : {best_val_loss:.4f}")
-    log(f"  best checkpoint : {ckpt_dir / 'best.pt'}")
-    log(f"  last checkpoint : {ckpt_dir / 'last.pt'}")
+    _best_ckpts = sorted(ckpt_dir.glob("spatial_best_e*.pt"))
+    _last_ckpts = sorted(ckpt_dir.glob("spatial_last_e*.pt"))
+    log(f"  best checkpoint : {_best_ckpts[-1].name if _best_ckpts else 'none'}")
+    log(f"  last checkpoint : {_last_ckpts[-1].name if _last_ckpts else 'none'}")
     log(f"  jsonl log       : {run_dir / 'train_log.jsonl'}")
     log(f"  text log        : {logs_dir / _log_fname}")
+    _best_ckpt_path = _best_ckpts[-1] if _best_ckpts else ckpt_dir / "spatial_best_e????.pt"
     log(f"\n  To generate embeddings run:")
     log(f"    python spatial_infer.py \\")
     log(f"        --config     {args.config} \\")
-    log(f"        --checkpoint {ckpt_dir / 'best.pt'} \\")
+    log(f"        --checkpoint {_best_ckpt_path} \\")
     log(f"        --out-dir    {run_dir / 'embeddings'}")
+    log(f"\n  To resume or extend training:")
+    log(f"    python spatial_train.py --config {args.config} --resume")
+    log(f"    python spatial_train.py --config {args.config} --resume-best")
+    log(f"    python spatial_train.py --config {args.config} --resume --epochs 800  # extend")
     log(SEP)
     _text_log.close()
 
