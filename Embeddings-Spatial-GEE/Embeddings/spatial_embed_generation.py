@@ -263,6 +263,38 @@ def build_vrt(tif_paths: list, vrt_path: Path, logger: logging.Logger):
 
 
 # ---------------------------------------------------------------------------
+# Retile VRT → 512×512 GeoTIFFs
+# ---------------------------------------------------------------------------
+def retile_512(vrt_path: Path, retile_dir: Path, logger: logging.Logger):
+    """Retile VRT mosaic into 512×512 GeoTIFFs using gdal_retile.py."""
+    if not vrt_path.exists():
+        logger.warning(f"  [RETILE] VRT not found: {vrt_path} — skipping")
+        return
+    retile_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        subprocess.run(
+            [
+                "gdal_retile.py",
+                "-ps", "512", "512",
+                "-co", "COMPRESS=DEFLATE",
+                "-co", "PREDICTOR=2",
+                "-co", "TILED=YES",
+                "-co", "BLOCKXSIZE=256",
+                "-co", "BLOCKYSIZE=256",
+                "-targetDir", str(retile_dir),
+                str(vrt_path),
+            ],
+            check=True, capture_output=True,
+        )
+        tiles = sorted(retile_dir.glob("*.tif"))
+        logger.info(f"  Retiled → {len(tiles)} × 512×512 tiles  →  {retile_dir.name}/")
+    except FileNotFoundError:
+        logger.warning("  [RETILE] gdal_retile.py not found — skipping")
+    except subprocess.CalledProcessError as e:
+        logger.warning(f"  [RETILE] gdal_retile.py failed: {e.stderr.decode()[:300]}")
+
+
+# ---------------------------------------------------------------------------
 # Main: process one district
 # ---------------------------------------------------------------------------
 def run_district(
@@ -341,12 +373,14 @@ def run_district(
                 f"ETA={eta_min:.1f} min"
             )
 
-    # VRT mosaic for this district × year
+    # VRT mosaic + 512×512 retile for this district × year
     if write_vrt and tif_paths:
-        year_tag  = str(year) if year is not None else "all"
-        dt_suffix = f"_{start_date}_{end_date}" if start_date else ""
-        vrt_path  = out_root / district / f"{district}_{year_tag}{dt_suffix}_mosaic.vrt"
+        year_tag     = str(year) if year is not None else "all"
+        dt_suffix    = f"_{start_date}_{end_date}" if start_date else ""
+        vrt_path     = out_root / district / f"{district}_{year_tag}{dt_suffix}_mosaic.vrt"
+        tiles512_dir = out_root / district / f"{district}_{year_tag}{dt_suffix}_tiles512"
         build_vrt(tif_paths, vrt_path, logger)
+        retile_512(vrt_path, tiles512_dir, logger)
 
     elapsed_total = (time.time() - t0) / 60
     logger.info(

@@ -162,16 +162,16 @@ def _process_job(
         start_date = cfg["paths"].get("start_date", "")
         end_date   = cfg["paths"].get("end_date", "")
         dt_suffix  = f"_{start_date}_{end_date}" if start_date else ""
-        date_tag   = f"{year_tag}{dt_suffix}"           # e.g. 2025_20250601_20260531
-        dist_dir   = out_root / district / date_tag     # zip only this year+date folder
-        zip_name   = f"{district}_{date_tag}_Emb_spatial.zip"
+        date_tag     = f"{year_tag}{dt_suffix}"           # e.g. 2025_20250601_20260531
+        tiles512_dir = out_root / district / f"{district}_{date_tag}_tiles512"
+        zip_name     = f"{district}_{date_tag}_Emb_spatial.zip"
         zip_path   = out_root / "zips" / zip_name
         zip_path.parent.mkdir(parents=True, exist_ok=True)
         s3_root    = cfg["paths"].get("s3_root", "Embeddings_testing/Embeddings_Spatial/District")
         s3_key     = f"{s3_root}/{district}/{date_tag}/{zip_name}"
 
-        logger.info(f"  Zipping {dist_dir} ...")
-        size_mb = _zip_dir(dist_dir, zip_path)
+        logger.info(f"  Zipping {tiles512_dir} ...")
+        size_mb = _zip_dir(tiles512_dir, zip_path)
         logger.info(f"  Zip size: {size_mb:.1f} MB")
 
         _upload_to_s3(zip_path, s3_key, logger)
