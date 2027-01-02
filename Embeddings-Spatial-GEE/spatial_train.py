@@ -108,6 +108,17 @@ def wait_for_gpu_memory(required_gb: float, device: torch.device,
         time.sleep(poll_interval)
 
 
+def gpu_mem_str(device: torch.device) -> str:
+    """Returns 'used/total GB' string for the GPU (reflects all processes)."""
+    if device.type != "cuda":
+        return "CPU"
+    idx = device.index if device.index is not None else 0
+    free, total = torch.cuda.mem_get_info(idx)
+    used = (total - free) / 1024 ** 3
+    total_gb = total / 1024 ** 3
+    return f"{used:.1f}/{total_gb:.0f}GB"
+
+
 # ---------------------------------------------------------------------------
 # Helper: frozen encoder (chunked to bound attention memory)
 # ---------------------------------------------------------------------------
@@ -342,6 +353,7 @@ def main():
     log(f"  epochs          : {tc['epochs']}  (early stop patience = {tc['early_stop_patience']})")
     log(f"  warmup          : {int(tc['warmup_frac'] * tc['epochs'])} epochs ({tc['warmup_frac']*100:.0f}%)")
     log(f"  chunk           : {tc['chunk']} pixels/pass  |  num_workers = {tc['num_workers']}")
+    log(f"  accum_steps     : {tc.get('accum_steps', 1)}  (effective shard batch per optimizer step)")
     log(SEP2)
     oc = cfg["optimizer"]
     log(f"  lr (swin/heads) : {oc['lr']}  |  lr (decoder) : {oc.get('decoder_lr', oc['lr']*0.5)}")
@@ -519,16 +531,16 @@ def main():
     keep_last        = cfg["checkpointing"]["keep_last"]
     min_free_gb      = tc.get("min_free_gb", 1.5)
     steps_per_epoch  = tc.get("steps_per_epoch", None)   # None = use all shards
+    accum_steps      = tc.get("accum_steps", 1)
 
     # -------------------------------------------------------------------
     # Training loop
     # -------------------------------------------------------------------
     log_section(f"TRAINING  (epochs {start_epoch + 1} → {total_epochs})")
     log(f"  {'epoch':>6}  {'train':>8}  {'val':>8}  {'lr':>9}  "
-        f"{'time':>7}  {'patience':>12}  note")
+        f"{'time':>7}  {'patience':>12}  {'GPU':>10}  note")
     log(SEP2)
 
-    total_step = 0
     speed_checked = False
 
     for epoch in range(start_epoch, total_epochs):
@@ -539,49 +551,79 @@ def main():
         bb.encoder.eval()
 
         train_loss  = 0.0
-        steps_taken = 0
+        opt_steps   = 0    # optimizer steps (after accumulation)
         t0 = time.time()
+        cur_lr = opt.param_groups[0]["lr"]
+        epoch_steps = steps_per_epoch or len(train_ds)
+        opt_steps_total = (epoch_steps + accum_steps - 1) // accum_steps
 
-        for step, raw_batch in enumerate(islice(train_loader, steps_per_epoch)):
+        # Epoch header
+        log(f"\n{SEP}")
+        log(f"  Epoch {epoch + 1}/{total_epochs}  |  GPU: {gpu_mem_str(dev)}  |  LR: {cur_lr:.2e}  |"
+            f"  {epoch_steps} shards  ({accum_steps} accum → {opt_steps_total} opt-steps)")
+        log(SEP2)
+
+        # Gradient accumulation state
+        opt.zero_grad(set_to_none=True)
+        accum_loss  = 0.0
+        accum_parts = {"mae": 0.0, "bt": 0.0, "curve": 0.0}
+        accum_count = 0
+
+        for fwd_step, raw_batch in enumerate(islice(train_loader, steps_per_epoch)):
             batch = make_spatial_two_view(raw_batch, ssl_cfg, rng)
             loss, parts = forward_window(bb, spatial, proj, curve_head, batch, cfg, dev)
 
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(
-                list(spatial.parameters()) + list(proj.parameters()) +
-                list(curve_head.parameters()) + dec_params,
-                oc["clip_grad_norm"],
-            )
-            opt.step()
-            train_loss  += loss.item()
-            steps_taken += 1
-            total_step  += 1
-            global_step += 1
+            # Scale loss by accum_steps so gradients are averaged (not summed)
+            (loss / accum_steps).backward()
+            accum_loss  += loss.item()
+            for k in accum_parts:
+                accum_parts[k] += parts[k]
+            accum_count += 1
 
-            # Step-level log
-            epoch_steps = steps_per_epoch or len(train_ds)
-            if (step + 1) % print_every == 0:
-                cur_lr = opt.param_groups[0]["lr"]
-                log(f"    [step {step + 1:5d}/{epoch_steps}]  "
-                    f"loss={loss.item():.4f}  "
-                    f"mae={parts['mae']:.4f}  "
-                    f"bt={parts['bt']:.4f}  "
-                    f"curve={parts['curve']:.4f}  "
-                    f"lr={cur_lr:.2e}")
+            is_last_fwd = (fwd_step + 1 >= epoch_steps)
+            if accum_count == accum_steps or is_last_fwd:
+                torch.nn.utils.clip_grad_norm_(
+                    list(spatial.parameters()) + list(proj.parameters()) +
+                    list(curve_head.parameters()) + dec_params,
+                    oc["clip_grad_norm"],
+                )
+                opt.step()
+                opt.zero_grad(set_to_none=True)
 
-            # Speed estimate after first few steps (epoch 1 only)
-            if not speed_checked and total_step == 10:
-                secs_per_step = (time.time() - t0) / 10
-                est_epoch_min = secs_per_step * epoch_steps / 60
-                est_total_hrs = secs_per_step * epoch_steps * total_epochs / 3600
-                log(f"\n  [speed] ~{secs_per_step:.1f}s/step  "
-                    f"→ ~{est_epoch_min:.1f} min/epoch  ({epoch_steps} steps/epoch)"
-                    f"→ ~{est_total_hrs:.1f} hrs for {total_epochs} epochs\n")
-                speed_checked = True
+                avg_step_loss = accum_loss / accum_count
+                for k in accum_parts:
+                    accum_parts[k] /= accum_count
+                train_loss += avg_step_loss
+                opt_steps  += 1
+                global_step += 1
+
+                # Step-level log (every print_every optimizer steps)
+                if opt_steps % print_every == 0:
+                    log(f"    [step {opt_steps:5d}/{opt_steps_total}]  "
+                        f"loss={avg_step_loss:.4f}  "
+                        f"mae={accum_parts['mae']:.4f}  "
+                        f"bt={accum_parts['bt']:.4f}  "
+                        f"curve={accum_parts['curve']:.4f}  "
+                        f"lr={opt.param_groups[0]['lr']:.2e}  "
+                        f"GPU={gpu_mem_str(dev)}")
+
+                # Speed estimate after first 10 optimizer steps (epoch 1 only)
+                if not speed_checked and global_step == 10:
+                    secs_per_step = (time.time() - t0) / 10
+                    est_epoch_min = secs_per_step * opt_steps_total / 60
+                    est_total_hrs = secs_per_step * opt_steps_total * total_epochs / 3600
+                    log(f"\n  [speed] ~{secs_per_step:.1f}s/opt-step  "
+                        f"→ ~{est_epoch_min:.1f} min/epoch  "
+                        f"→ ~{est_total_hrs:.1f} hrs for {total_epochs} epochs\n")
+                    speed_checked = True
+
+                # Reset accumulation buffers
+                accum_loss  = 0.0
+                accum_parts = {"mae": 0.0, "bt": 0.0, "curve": 0.0}
+                accum_count = 0
 
         sched.step()
-        avg_train = train_loss / max(1, steps_taken)
+        avg_train = train_loss / max(1, opt_steps)
         cur_lr    = opt.param_groups[0]["lr"]
 
         # ---------------------------------------------------------------
@@ -590,15 +632,25 @@ def main():
         spatial.eval(); proj.eval(); curve_head.eval(); bb.decoder.eval()
         val_loss = 0.0
         val_rng  = np.random.default_rng(epoch + 9999)
+        val_total = len(val_ds)
 
+        log(f"\n  [val] {val_total} shards  GPU: {gpu_mem_str(dev)}")
+        val_t0 = time.time()
         val_steps_taken = 0
         with torch.no_grad():
-            for raw_batch in islice(val_loader, steps_per_epoch):
+            for raw_batch in val_loader:
                 batch = make_spatial_two_view(raw_batch, ssl_cfg, val_rng)
                 loss, _ = forward_window(bb, spatial, proj, curve_head, batch, cfg, dev)
                 val_loss += loss.item()
                 val_steps_taken += 1
+                if val_steps_taken % 500 == 0:
+                    log(f"    [val {val_steps_taken:5d}/{val_total}]  "
+                        f"running_avg={val_loss / val_steps_taken:.4f}  "
+                        f"GPU={gpu_mem_str(dev)}")
         avg_val = val_loss / max(1, val_steps_taken)
+        val_elapsed = time.time() - val_t0
+        log(f"  [val] done — {val_steps_taken} shards  {val_elapsed:.1f}s  avg={avg_val:.4f}  "
+            f"GPU={gpu_mem_str(dev)}")
 
         elapsed = (time.time() - t0) / 60.0
         note    = ""
@@ -635,12 +687,13 @@ def main():
         # ---------------------------------------------------------------
         # Epoch summary line
         # ---------------------------------------------------------------
-        log(f"  {epoch + 1:>6}/{total_epochs}  "
+        log(f"\n  {epoch + 1:>6}/{total_epochs}  "
             f"{avg_train:>8.4f}  "
             f"{avg_val:>8.4f}  "
             f"{cur_lr:>9.2e}  "
             f"{elapsed:>5.1f}min  "
             f"patience {patience_counter:>2}/{patience}  "
+            f"{gpu_mem_str(dev):>10}  "
             f"{note}")
 
         # ---------------------------------------------------------------
